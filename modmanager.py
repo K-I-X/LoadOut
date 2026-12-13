@@ -1105,7 +1105,7 @@ a { color:inherit; }
 .app { display:grid; grid-template-columns:256px minmax(0,1fr); min-height:100vh; }
 .side { position:sticky; top:0; height:100vh; overflow-y:auto; display:flex; flex-direction:column; padding:20px 12px; background:var(--side); border-right:1px solid var(--line); }
 .brand { display:flex; align-items:center; gap:10px; height:32px; padding:0 8px; font-size:17px; font-weight:600; letter-spacing:-.01em; background:none; border:0; cursor:pointer; text-align:left; }
-.brand .i { width:20px; height:20px; color:var(--accent); }
+.brand .mark { width:22px; height:22px; flex:none; }
 .side-label { margin:24px 8px 8px; font-size:12px; line-height:16px; color:var(--muted); }
 #games { display:flex; flex-direction:column; gap:2px; }
 .game { position:relative; display:flex; align-items:center; gap:12px; width:100%; height:44px; padding:0 8px; border:0; border-radius:8px; background:none; text-align:left; cursor:pointer; transition:background-color .15s var(--ease); }
@@ -1432,7 +1432,7 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 <body>
 <div class="app">
   <aside class="side">
-    <button class="brand" id="home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>Loadout</button>
+    <button class="brand" id="home"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3" width="5.5" height="17.5" rx="2.2" fill="#f0a43a"/><rect x="3.5" y="15" width="17" height="5.5" rx="2.2" fill="#f0a43a"/><rect x="12" y="5.5" width="6.5" height="6.5" rx="1.8" fill="#ededed"/></svg>Loadout</button>
     <button class="game nav-lib" id="libBtn"><span class="slot"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg></span><span class="game-name">Library</span></button>
     <div class="side-label" id="gamesLabel" hidden>Your games</div>
     <nav id="games" aria-labelledby="gamesLabel"></nav>
