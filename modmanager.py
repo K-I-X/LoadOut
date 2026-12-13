@@ -26,6 +26,7 @@ import webbrowser
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from difflib import SequenceMatcher
 from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
@@ -298,16 +299,29 @@ def install(gid, key, fetch, notes, seen):
 
 # ---------- sources ----------
 
-def gb_search(g, text):
-    d = get(f"{GB}/Game/{g['gamebanana']}/Subfeed", _nPage=1, _sSort="default",
-            _csvModelInclusions="Mod", **({"_sName": text} if text else {}))
+NAMES = {"gamebanana": "GameBanana", "thunderstore": "Thunderstore", "nexus": "Nexus Mods", "steam": "Steam Workshop", "github": "GitHub"}
+
+
+def clean_name(name):
+    """Steam names carry marks the mod sites don't: "EA SPORTS FC™ 27" -> "EA SPORTS FC 27"."""
+    return " ".join(re.sub(r"[™®©:]", " ", name).split())
+
+
+def gb_search(g, text, page, sort):
+    if text:  # only the feed endpoint searches by name: 15 a page
+        d = get(f"{GB}/Game/{int(g['gamebanana'])}/Subfeed", _nPage=page, _sName=text, _csvModelInclusions="Mod",
+                _sSort={"newest": "new", "updated": "updated"}.get(sort, "default"))
+    else:
+        d = get(f"{GB}/Mod/Index", _nPage=page, _nPerpage=50, **{"_aFilters[Generic_Game]": int(g["gamebanana"])},
+                _sSort={"newest": "Generic_Newest", "updated": "Generic_LatestUpdated"}.get(sort, "Generic_MostDownloaded"))
     out = []
     for r in d["_aRecords"]:
         img = (r.get("_aPreviewMedia", {}).get("_aImages") or [{}])[0]
-        out.append({"id": str(r["_idRow"]), "name": r["_sName"], "url": r["_sProfileUrl"],
-                    "desc": "by " + r.get("_aSubmitter", {}).get("_sName", "?"),
-                    "icon": img and f"{img['_sBaseUrl']}/{img.get('_sFile100', img['_sFile'])}"})
-    return out
+        out.append({"id": str(r["_idRow"]), "name": r["_sName"], "url": r["_sProfileUrl"], "desc": "",
+                    "author": r.get("_aSubmitter", {}).get("_sName", ""), "likes": r.get("_nLikeCount"), "views": r.get("_nViewCount"),
+                    "icon": img and f"{img['_sBaseUrl']}/{img.get('_sFile220', img.get('_sFile100', img['_sFile']))}"})
+    meta = d["_aMetadata"]
+    return out, not meta["_bIsComplete"], meta["_nRecordCount"]
 
 
 def gb_fetch(g, pid, dest, tmp):
@@ -322,12 +336,14 @@ def gb_fetch(g, pid, dest, tmp):
     return d["_sName"], []
 
 
-def ts_search(g, text):
+def ts_search(g, text, page, sort):
     c = g["thunderstore"]
-    d = get(f"{TS}/api/cyberstorm/listing/{q(c)}/", q=text, ordering="most-downloaded")
+    d = get(f"{TS}/api/cyberstorm/listing/{q(c)}/", q=text, page=page,
+            ordering={"newest": "newest", "updated": "last-updated"}.get(sort, "most-downloaded"))
     return [{"id": f"{r['namespace']}/{r['name']}", "name": r["name"].replace("_", " "), "desc": r["description"],
+             "author": r["namespace"], "downloads": r["download_count"], "likes": r["rating_count"],
              "icon": r["icon_url"], "url": f"{TS}/c/{q(c)}/p/{q(r['namespace'])}/{q(r['name'])}/"}
-            for r in d["results"]]
+            for r in d["results"] if not r.get("is_deprecated")], bool(d["next"]), d["count"]
 
 
 def ts_fetch(g, pid, dest, tmp):
@@ -420,33 +436,40 @@ def nx_fetch(g, mod, dest, tmp, link=None):
 FETCH = {"gamebanana": gb_fetch, "thunderstore": ts_fetch, "github": gh_fetch, "nexus": nx_fetch}
 
 
-def nx_search(g, text):
+def nx_search(g, text, page, sort):
     f = {"gameDomainName": [{"value": g["nexus"], "op": "EQUALS"}]}
     if text:
         f["name"] = [{"value": text, "op": "WILDCARD"}]
-    d = gql("query($f: ModsFilter, $s: [ModsSort!]) { mods(filter: $f, sort: $s, count: 20) "
-            "{ nodes { name summary modId thumbnailUrl } } }", f=f, s=[{"downloads": {"direction": "DESC"}}])
+    key = {"newest": "createdAt", "updated": "updatedAt"}.get(sort, "downloads")
+    d = gql("query($f: ModsFilter, $s: [ModsSort!], $o: Int) { mods(filter: $f, sort: $s, count: 50, offset: $o) "
+            "{ totalCount nodes { name summary modId thumbnailUrl downloads endorsements uploader { name } } } }",
+            f=f, s=[{key: {"direction": "DESC"}}], o=(page - 1) * 50)["mods"]
     return [{"id": str(m["modId"]), "name": m["name"], "desc": m["summary"], "icon": m["thumbnailUrl"],
-             "url": f"https://www.nexusmods.com/{g['nexus']}/mods/{m['modId']}"} for m in d["mods"]["nodes"]]
+             "author": (m.get("uploader") or {}).get("name", ""), "downloads": m["downloads"], "likes": m["endorsements"],
+             "url": f"https://www.nexusmods.com/{g['nexus']}/mods/{m['modId']}"} for m in d["nodes"]], page * 50 < d["totalCount"], d["totalCount"]
 
 
-def steam_search(g, text):
+def steam_search(g, text, page, sort):
+    sort = "textsearch" if text else {"newest": "mostrecent", "updated": "lastupdated"}.get(sort, "trend")
     url = "https://steamcommunity.com/workshop/browse/?" + urllib.parse.urlencode(
-        {"appid": g["steam"], "searchtext": text, "browsesort": "textsearch" if text else "trend", "section": "readytouseitems"})
+        {"appid": g["steam"], "searchtext": text, "browsesort": sort, "section": "readytouseitems", "p": page, "numperpage": 30})
     with open_url(url) as r:
-        page = r.read().decode("utf-8", "replace")
+        page_html = r.read().decode("utf-8", "replace")
     # shortcut: Steam has no keyless Workshop API, so this reads the web page; if Steam redesigns it, results go empty until updated
     out = {}
-    for i, img, title in re.findall(r'filedetails/\?id=(\d+)"[^>]*><img src="([^"]+)" alt="([^"]*)"', page):
+    for i, img, title in re.findall(r'filedetails/\?id=(\d+)"[^>]*><img src="([^"]+)" alt="([^"]*)"', page_html):
         out.setdefault(i, {"id": i, "name": html.unescape(title), "desc": "", "icon": html.unescape(img),
                            "url": f"https://steamcommunity.com/sharedfiles/filedetails/?id={i}"})
-    return list(out.values())[:20]
+    total = re.search(r"of ([\d,]+) entries", page_html)
+    return list(out.values()), len(out) >= 30, int(total[1].replace(",", "")) if total else None
 
 
-def gh_search(g, text):
-    d = get("https://api.github.com/search/repositories", q=f"{g['name']} mod {text}".strip(), per_page=10)
-    return [{"id": r["full_name"], "name": r["full_name"], "desc": r["description"] or "",
-             "icon": r["owner"]["avatar_url"], "url": r["html_url"]} for r in d["items"]]
+def gh_search(g, text, page, sort):
+    d = get("https://api.github.com/search/repositories", q=f"{clean_name(g['name'])} mod {text}".strip(), per_page=30, page=page,
+            **({"sort": "updated"} if sort in ("newest", "updated") else {}))
+    return [{"id": r["full_name"], "name": r["full_name"], "desc": r["description"] or "", "author": r["owner"]["login"],
+             "likes": r["stargazers_count"], "icon": r["owner"]["avatar_url"], "url": r["html_url"]}
+            for r in d["items"]], page * 30 < min(d["total_count"], 1000), d["total_count"]  # GitHub serves the first 1000
 
 
 @cache
@@ -554,26 +577,44 @@ def api_steam_games():
 
 
 def api_find_game(name):
-    def gb():
-        return [{"id": str(r["_idRow"]), "name": r["_sName"]}
-                for r in get(f"{GB}/Util/Game/NameMatch", _sName=name)["_aRecords"]]
+    name = clean_name(name)
+    words = name.split()
+    # "EA SPORTS FC 27" isn't on a site yet? Then "EA SPORTS FC" finds the series, ranked by closeness
+    tries = [" ".join(words[:n]) for n in range(len(words), max(len(words) - 3, 0), -1)]
 
-    def ts():
-        return [c for c in ts_communities() if name.lower() in c["name"].lower()]
+    def gb(t):
+        return [{"id": str(r["_idRow"]), "name": r["_sName"]} for r in get(f"{GB}/Util/Game/NameMatch", _sName=t)["_aRecords"]]
 
-    def nx():
+    def ts(t):
+        return [c for c in ts_communities() if t.lower() in c["name"].lower()]
+
+    def nx(t):
         d = gql("query($f: GamesSearchFilter) { games(filter: $f, count: 10) { nodes { name domainName } } }",
-                f={"name": [{"value": name, "op": "WILDCARD"}]})
-        games = [{"id": n["domainName"], "name": n["name"]} for n in d["games"]["nodes"]]
-        return sorted(games, key=lambda x: (x["name"].lower() != name.lower(), len(x["name"])))
+                f={"name": [{"value": t, "op": "WILDCARD"}]})
+        return [{"id": n["domainName"], "name": n["name"]} for n in d["games"]["nodes"]]
+
+    def closeness(x):  # ties go to the later name: "FC 26" over "FC 24"
+        return SequenceMatcher(None, name.lower(), x["name"].lower()).ratio(), x["name"]
 
     out = {}
     for k, fn in (("gamebanana", gb), ("thunderstore", ts), ("nexus", nx)):
-        try:
-            out[k] = fn()
-        except Exception:
-            out[k] = []  # a site being down shouldn't stop you adding the game
+        out[k] = []
+        for t in tries:
+            try:
+                found = fn(t)
+            except Exception:
+                break  # a site being down shouldn't stop you adding the game
+            if found:
+                out[k] = sorted(found, key=closeness, reverse=True)
+                break
     return out
+
+
+def sites(gamebanana, thunderstore, nexus):
+    if not re.fullmatch(r"\d*", str(gamebanana)) or not re.fullmatch(r"[a-z0-9]*", nexus) \
+            or not re.fullmatch(r"[\w-]*", thunderstore):  # these go into site addresses
+        raise UserError("Invalid mod site match.")
+    return {"gamebanana": str(gamebanana), "thunderstore": thunderstore, "nexus": nexus}
 
 
 def api_add_game(name, folder, steam, gamebanana="", thunderstore="", nexus=""):
@@ -584,16 +625,24 @@ def api_add_game(name, folder, steam, gamebanana="", thunderstore="", nexus=""):
         raise UserError("Pick one of your Steam games.")
     if not folder.is_dir():
         raise UserError(f"Folder not found: {folder}")
-    if not re.fullmatch(r"[a-z0-9]*", nexus):  # goes into Nexus page addresses
-        raise UserError("Invalid Nexus game.")
+    links = sites(gamebanana, thunderstore, nexus)
     gid = re.sub(r"[^\w-]", "_", name).strip("_") or "game"
     while gid in state["games"]:
         gid += "_"
-    state["games"][gid] = {"name": name.strip(), "folder": str(folder.resolve()),
-                           "gamebanana": str(int(gamebanana)) if gamebanana else "",
-                           "thunderstore": thunderstore, "nexus": nexus, "steam": str(steam), "mods": {}}
+    state["games"][gid] = {"name": name.strip(), "folder": str(folder.resolve()), **links, "steam": str(steam), "mods": {}}
     save()
     return {"id": gid}
+
+
+def api_set_sites(game, gamebanana="", thunderstore="", nexus=""):
+    state["games"][game].update(sites(gamebanana, thunderstore, nexus))
+    save()
+    return {}
+
+
+def api_open_folder(game):
+    os.startfile(state["games"][game]["folder"])
+    return {}
 
 
 def api_remove_game(game):
@@ -608,24 +657,33 @@ def api_remove_game(game):
     return {}
 
 
-def api_search(game, text=""):
+def api_search(game, text="", page=1, sort="popular", sources=None):
+    """One page from each site (or just `sources`, for loading more). Results alternate between sites."""
     g = state["games"][game]
-    sources = [(s, fn) for s, fn, on in (("gamebanana", gb_search, g["gamebanana"]),
-                                         ("thunderstore", ts_search, g["thunderstore"]),
-                                         ("nexus", nx_search, g.get("nexus")),  # .get: games added before these existed
-                                         ("steam", steam_search, g.get("steam")),
-                                         ("github", gh_search, True)) if on]
+    page = max(1, int(page))
+    todo = [(s, fn) for s, fn, on in (("gamebanana", gb_search, g["gamebanana"]),
+                                      ("thunderstore", ts_search, g["thunderstore"]),
+                                      ("nexus", nx_search, g.get("nexus")),  # .get: games added before these existed
+                                      ("steam", steam_search, g.get("steam")),
+                                      ("github", gh_search, True)) if on and (sources is None or s in sources)]
 
     def run(src):
         s, fn = src
         try:
-            return [dict(r, source=s) for r in fn(g, text)], None
+            rs, more, total = fn(g, text, page, sort)
+            return s, [dict(r, source=s) for r in rs], more, total, None
+        except urllib.error.HTTPError as e:
+            busy = e.code in (403, 429)  # rate limits: GitHub and Steam allow only so many searches a minute
+            return s, [], False, None, f"{NAMES[s]} is busy, try again in a minute." if busy else f"{NAMES[s]} search failed: {e}"
         except Exception as e:
-            return [], f"{s} search failed: {e}"
+            return s, [], False, None, f"{NAMES[s]} search failed: {e}"
 
     with ThreadPoolExecutor() as ex:
-        res = list(ex.map(run, sources))
-    return {"results": [r for rs, _ in res for r in rs], "notes": [n for _, n in res if n]}
+        res = list(ex.map(run, todo))
+    lists = [rs for _, rs, *_ in res]
+    mixed = [r for i in range(max(map(len, lists), default=0)) for rs in lists if i < len(rs) for r in [rs[i]]]
+    return {"results": mixed, "notes": [n for *_, n in res if n],
+            "more": {s: more for s, _, more, *_ in res}, "totals": {s: t for s, _, _, t, _ in res if t is not None}}
 
 
 def api_install(game, source, id):
@@ -704,7 +762,7 @@ def api_delete(game, key):
 
 
 API = {n[4:]: f for n, f in list(globals().items()) if n.startswith("api_")}
-READ_ONLY = {"search", "find_game"}  # network-only: don't make the page wait behind an install
+READ_ONLY = {"search", "find_game", "open_folder"}  # network-only: don't make the page wait behind an install
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -903,7 +961,7 @@ main { min-width:0; }
 .chip { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 12px; border:1px solid var(--line); border-radius:8px; background:none; color:var(--text2); cursor:pointer; transition:color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease); }
 .chip:hover { color:var(--text); border-color:var(--line2); }
 .chip[aria-pressed=true] { background:var(--raised); border-color:var(--line2); color:var(--text); }
-.status { margin:16px 0 0; font-size:13px; color:var(--muted); }
+.status { margin:16px 0 0; font-size:13px; color:var(--muted); white-space:pre-line; }
 .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(232px, 1fr)); gap:16px; margin-top:16px; }
 .mod { display:flex; flex-direction:column; overflow:hidden; background:var(--card); border:1px solid var(--line); border-radius:12px; transition:border-color .15s var(--ease); }
 .mod:hover { border-color:var(--line2); }
@@ -993,7 +1051,25 @@ main { min-width:0; }
 .tile.new .tag { opacity:0; transition:opacity .15s var(--ease); }
 .tile.new:hover .tag, .tile.new .cover:focus-visible .tag { opacity:1; }
 @media (hover:none) { .tile-play, .tile.new .tag { opacity:1; transform:none; } }
-.danger-zone { display:flex; justify-content:flex-end; margin-top:24px; }
+/* search: sort, stats, paging */
+.sort { height:36px; border-radius:6px; background:var(--raised); border-color:transparent; cursor:pointer; }
+.mod-stats { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; margin-top:6px; font:12px/16px var(--mono); color:var(--muted); }
+.mod-stats span { display:inline-flex; align-items:center; gap:4px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mod-stats .i { width:12px; height:12px; }
+.mod.skeleton { pointer-events:none; }
+.bone { display:block; height:12px; margin-top:8px; border-radius:6px; background:var(--raised); }
+.mod.skeleton .thumb { background:var(--raised); }
+.sentinel { display:flex; justify-content:center; padding:24px 0 0; }
+/* game menu */
+.menu { position:absolute; z-index:30; min-width:208px; padding:4px; background:var(--raised); border:1px solid var(--line2); border-radius:10px; box-shadow:0 12px 32px rgba(0,0,0,.45); animation:rise .15s var(--ease); }
+.menu-item { display:flex; align-items:center; gap:10px; width:100%; height:36px; padding:0 10px; border:0; border-radius:6px; background:none; color:var(--text); text-align:left; cursor:pointer; }
+.menu-item:hover, .menu-item:focus-visible { background:var(--hover); outline:none; }
+.menu-item .i { color:var(--text2); }
+.menu-item.danger, .menu-item.danger .i { color:var(--danger); }
+.icon-btn.on-art { width:36px; height:36px; background:rgba(20,20,21,.72); border:1px solid var(--line2); color:var(--text); }
+.tile-more { position:absolute; top:8px; left:8px; width:32px; height:32px; opacity:0; transition:opacity .15s var(--ease); }
+.tile-art:hover .tile-more, .tile-more:focus-visible { opacity:1; }
+@media (hover:none) { .tile-more { opacity:1; } }
 
 /* first run: the Steam library as a shelf */
 .welcome { max-width:1440px; padding:64px 32px; animation:rise .4s var(--ease); }
@@ -1057,7 +1133,7 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 <dialog id="addGame">
   <form id="addGameForm" class="dlg" method="dialog">
     <div class="dlg-head">
-      <h2>Add a Steam game</h2>
+      <h2 id="gTitle">Add a Steam game</h2>
       <button type="button" class="icon-btn" id="closeGame" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
     </div>
     <label class="field"><span>Game</span><select id="gSteam" required></select></label>
@@ -1110,11 +1186,18 @@ const ICONS = {  // lucide
   ext: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  heart: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>',
+  star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
+  eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  sites: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
 };
 const STEAM_ART = (appid, file) => `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/${file}`;
 
 let S = { games: {} }, cur = null, shown = null, tab = "search", results = [], notes = [], filter = "all", steamGames = null;
+let pages = {}, more = {}, totals = {}, loading = false, searchSeq = 0, typeTimer, sortSel, moreBtn, sentinel, heroMenu;
 let heroMeta, heroActions, instCount, panels = {}, tabBtns = {}, installedBox, gridBox, filtersBox, statusLine, searchInput, searchBtn;
 const $ = id => document.getElementById(id);
 
@@ -1154,6 +1237,7 @@ async function busy(btn, label, work) {
   const old = [...btn.childNodes]; btn.disabled = true; btn.textContent = label;
   try { return await work(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; btn.replaceChildren(...old); }
 }
+const fmt = n => Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const modKey = (source, id) => `${source}-${id}`.replace(/[^\w.-]/g, "_").replace(/[. ]+$/, "");  // same as install() in Python
 
@@ -1170,7 +1254,8 @@ function renderSide() {
   $("gamesLabel").hidden = !ids.length;
   $("games").replaceChildren(...ids.map(id => {
     const g = S.games[id], n = Object.keys(g.mods).length;
-    return el("button", { className: "game", ariaCurrent: String(id === cur), onclick: () => { cur = id; renderSide(); renderMain(); } },
+    return el("button", { className: "game", ariaCurrent: String(id === cur), onclick: () => { cur = id; renderSide(); renderMain(); },
+        oncontextmenu: e => { e.preventDefault(); gameMenu(e.currentTarget, id); } },
       g.steam ? img(STEAM_ART(g.steam, "capsule_184x69.jpg"), "cap", letterTile(g.name, "cap")) : letterTile(g.name, "cap")(),
       el("span", { className: "game-name", textContent: g.name }), el("span", { className: "count", textContent: n || "" }));
   }));
@@ -1180,10 +1265,8 @@ function renderMain() {
   shown = cur; tab = "search"; results = []; notes = []; filter = "all";
   if (!cur) return renderWelcome();
   const g = S.games[cur];
-  const removeGame = el("button", { className: "btn quiet danger sm", textContent: "Remove game", onclick: () => busy(removeGame, "Removing…", async () => {
-    if (!confirm(`Remove ${g.name} from Loadout? Its mods are turned off and the game's original files put back.`)) return;
-    await api("remove_game", { game: cur }); cur = null; await refresh();
-  }) });
+  const gid = cur;
+  heroMenu = el("button", { className: "icon-btn on-art", ariaLabel: "More for this game", title: "More", onclick: e => gameMenu(e.currentTarget, gid) }, icon("more"));
   const hero = el("header", { className: "hero" + (g.steam ? "" : " plain") },
     g.steam && img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "hero-art", () => { hero.classList.add("plain"); return ""; }),
     el("div", {}, el("h1", { textContent: g.name }), heroMeta = el("p", { className: "meta" })), heroActions = el("div", { className: "actions" }));
@@ -1193,20 +1276,26 @@ function renderMain() {
     tabBtns[k] = el("button", { className: "tab", role: "tab", id: "tab-" + k, onclick: () => setTab(k) }, label,
       k === "installed" ? (instCount = el("span", { className: "count" })) : null)));
 
-  searchInput = el("input", { type: "search", placeholder: `Search mods for ${g.name}`, ariaLabel: "Search mods" });
+  searchInput = el("input", { type: "search", placeholder: `Search mods for ${g.name}`, ariaLabel: "Search mods",
+    oninput: () => { clearTimeout(typeTimer); typeTimer = setTimeout(runSearch, 450); } });
+  sortSel = el("select", { className: "sort", ariaLabel: "Sort by", onchange: runSearch },
+    ...[["popular", "Most popular"], ["newest", "Newest"], ["updated", "Recently updated"]].map(([value, textContent]) => el("option", { value, textContent })));
+  moreBtn = el("button", { className: "btn", type: "button", textContent: "Load more", onclick: loadMore });
+  sentinel = el("div", { className: "sentinel" }, moreBtn);
+  new IntersectionObserver(es => { if (es[0].isIntersecting && tab === "search") loadMore(); }, { rootMargin: "800px" }).observe(sentinel);
   searchBtn = el("button", { className: "btn primary", type: "submit", textContent: "Search" });
   filtersBox = el("div", { className: "filters", role: "group", ariaLabel: "Filter by site" });
   statusLine = el("p", { className: "status" }); gridBox = el("div", { className: "grid" });
   const siteLink = ([site, label]) => el("a", { href: "#", target: "_blank", rel: "noopener", textContent: label,
     onclick: e => { e.currentTarget.href = "https://www.google.com/search?q=" + encodeURIComponent(`site:${site} ${g.name} ${searchInput.value}`); } });
   panels.search = el("section", { className: "panel", role: "tabpanel" },
-    el("form", { className: "searchbar", role: "search", onsubmit: e => { e.preventDefault(); runSearch(); } }, icon("search"), searchInput, searchBtn),
-    filtersBox, statusLine, gridBox,
+    el("form", { className: "searchbar", role: "search", onsubmit: e => { e.preventDefault(); runSearch(); } }, icon("search"), searchInput, sortSel, searchBtn),
+    filtersBox, statusLine, gridBox, sentinel,
     el("p", { className: "more" }, "Also try ", ...MORE_SITES.flatMap((s, i) => [i ? " · " : "", siteLink(s)]),
       ". Download a mod there, then add it under Add a file."));
 
   installedBox = el("div");
-  panels.installed = el("section", { className: "panel", role: "tabpanel" }, installedBox, el("div", { className: "danger-zone" }, removeGame));
+  panels.installed = el("section", { className: "panel", role: "tabpanel" }, installedBox);
   panels.file = el("section", { className: "panel", role: "tabpanel" }, fileForm());
 
   $("main").replaceChildren(hero, tabs, panels.search, panels.installed, panels.file);
@@ -1222,30 +1311,69 @@ function setTab(k) {
   if (k === "search") searchInput.focus({ preventScroll: true });
 }
 
+function skeleton() {
+  return el("div", { className: "mod skeleton", ariaHidden: "true" }, el("div", { className: "thumb" }),
+    el("div", { className: "mod-body" }, el("span", { className: "bone", style: "width:72%" }), el("span", { className: "bone", style: "width:40%" })),
+    el("div", { className: "mod-foot" }, el("span", { className: "bone", style: "width:30%; margin:0" })));
+}
+const wanted = () => Object.keys(more).filter(k => more[k] && (filter === "all" || k === filter));
+
 async function runSearch() {
-  const game = cur, g = S.games[game];
-  const sites = [g.gamebanana && "GameBanana", g.thunderstore && "Thunderstore", g.nexus && "Nexus Mods", g.steam && "Steam Workshop", "GitHub"].filter(Boolean);
-  filtersBox.hidden = true; gridBox.replaceChildren();
-  statusLine.textContent = `Searching ${sites.join(", ")}…`;
-  await busy(searchBtn, "Searching…", async () => {
-    try {
-      const r = await api("search", { game, text: searchInput.value.trim() });
-      if (game !== cur) return;
-      results = r.results; notes = r.notes; filter = "all";
-    } catch (e) { if (game === cur) { results = []; notes = []; statusLine.textContent = e.message; } return; }
-    renderResults();
-  });
+  clearTimeout(typeTimer);
+  const game = cur, seq = ++searchSeq;
+  results = []; notes = []; more = {}; totals = {}; pages = {}; loading = false;
+  filtersBox.hidden = true; moreBtn.hidden = true; statusLine.textContent = "";
+  gridBox.replaceChildren(...Array.from({ length: 8 }, skeleton));
+  try {
+    const r = await api("search", { game, text: searchInput.value.trim(), sort: sortSel.value });
+    if (seq !== searchSeq || game !== cur) return;
+    results = r.results; notes = r.notes; more = r.more; totals = r.totals;
+    for (const k in more) pages[k] = 1;
+    if (filter !== "all" && !(filter in more)) filter = "all";
+  } catch (e) { if (seq === searchSeq) { gridBox.replaceChildren(); statusLine.textContent = e.message; } return; }
+  renderResults();
 }
 
-function renderResults() {
+// the next page from every site that has one (or just the site being filtered to)
+async function loadMore() {
+  const want = wanted();
+  if (loading || !want.length) return;
+  const game = cur, seq = searchSeq, from = results.length, byPage = {};
+  for (const k of want) (byPage[pages[k] + 1] ||= []).push(k);
+  loading = true; moreBtn.disabled = true; moreBtn.textContent = "Loading…";
+  try {
+    const got = await Promise.all(Object.entries(byPage).map(([page, sources]) =>
+      api("search", { game, text: searchInput.value.trim(), sort: sortSel.value, page: +page, sources }).then(r => [+page, sources, r])));
+    if (seq !== searchSeq || game !== cur) return;
+    const seen = new Set(results.map(m => m.source + m.id));
+    for (const [page, sources, r] of got) {
+      for (const k of sources) pages[k] = page;
+      Object.assign(more, r.more); Object.assign(totals, r.totals); notes = r.notes;
+      results.push(...r.results.filter(m => !seen.has(m.source + m.id)));
+    }
+  } catch (e) { toast(e.message, true); more = {}; }
+  finally { if (seq === searchSeq) { loading = false; moreBtn.disabled = false; moreBtn.textContent = "Load more"; } }
+  if (seq === searchSeq) renderResults(from);
+}
+
+function renderResults(from = 0) {
   const counts = {};
   for (const m of results) counts[m.source] = (counts[m.source] || 0) + 1;
-  const chip = (k, label, n) => el("button", { className: "chip", ariaPressed: String(filter === k), onclick: () => { filter = k; renderResults(); } },
-    label, el("span", { className: "count", textContent: n }));
-  filtersBox.replaceChildren(chip("all", "All", results.length), ...Object.keys(counts).map(k => chip(k, NAMES[k], counts[k])));
+  const total = k => totals[k] ?? counts[k] ?? 0;
+  const chip = (k, label, n) => el("button", { className: "chip", ariaPressed: String(filter === k),
+    onclick: () => { filter = k; renderResults(); if (sentinel.getBoundingClientRect().top < innerHeight + 800) loadMore(); } },
+    label, el("span", { className: "count", textContent: fmt(n) }));
+  const sources = Object.keys(more).filter(k => counts[k] || totals[k]);
+  filtersBox.replaceChildren(chip("all", "All", sources.reduce((a, k) => a + total(k), 0)), ...sources.map(k => chip(k, NAMES[k], total(k))));
   filtersBox.hidden = !results.length;
-  statusLine.textContent = notes.join("\n") || (results.length ? "" : "No mods found. Try fewer or different words.");
-  gridBox.replaceChildren(...results.filter(m => filter === "all" || m.source === filter).map(card));
+  const shown = results.filter(m => filter === "all" || m.source === filter);
+  const of = filter === "all" ? sources.reduce((a, k) => a + total(k), 0) : total(filter);
+  statusLine.textContent = [results.length ? `Showing ${shown.length.toLocaleString()} of ${of.toLocaleString()} mods` : notes.length ? "" : "No mods found. Try fewer or different words.", ...notes].filter(Boolean).join("\n");
+  const fresh = (from ? results.slice(from) : results).filter(m => filter === "all" || m.source === filter).map(card);
+  if (from) gridBox.append(...fresh); else gridBox.replaceChildren(...fresh);
+  moreBtn.hidden = !wanted().length;
+  // a short page leaves the sentinel on screen, where the observer won't fire again: keep filling
+  if (from && wanted().length) requestAnimationFrame(() => { if (sentinel.getBoundingClientRect().top < innerHeight + 800) loadMore(); });
 }
 
 function card(m) {
@@ -1276,7 +1404,12 @@ function card(m) {
   }
   return el("article", { className: "mod" },
     el("div", { className: "thumb" }, m.icon ? img(m.icon, "", letterTile(m.name, "")) : letterTile(m.name, "")()),
-    el("div", { className: "mod-body" }, el("a", { ...link, className: "mod-title", textContent: m.name }), m.desc && el("p", { className: "mod-desc", textContent: m.desc })),
+    el("div", { className: "mod-body" }, el("a", { ...link, className: "mod-title", textContent: m.name }),
+      el("div", { className: "mod-stats" }, m.author && el("span", { textContent: m.author, title: "Author" }),
+        m.downloads != null && el("span", { title: "Downloads" }, icon("download"), fmt(m.downloads)),
+        m.likes != null && el("span", { title: m.source === "github" ? "Stars" : "Likes" }, icon(m.source === "github" ? "star" : "heart"), fmt(m.likes)),
+        m.downloads == null && m.views != null && el("span", { title: "Views" }, icon("eye"), fmt(m.views))),
+      m.desc && el("p", { className: "mod-desc", textContent: m.desc })),
     el("div", { className: "mod-foot" }, el("span", { className: "src", textContent: NAMES[m.source] }), action));
 }
 
@@ -1285,7 +1418,7 @@ function renderInstalled() {
   const paused = modState(g).paused;
   heroMeta.textContent = paused ? `${plural(paused, "mod")} taken out for a clean run · Play puts them back`
     : mods.length ? `${plural(mods.length, "mod")} installed · ${on} on` : "No mods installed yet";
-  heroActions.replaceChildren(...playButtons(cur, false));
+  heroActions.replaceChildren(...playButtons(cur, false).filter(Boolean), heroMenu);
   instCount.textContent = mods.length || "";
   if (!mods.length) {
     return installedBox.replaceChildren(el("div", { className: "empty" }, el("p", { textContent: "No mods installed yet" }),
@@ -1354,11 +1487,42 @@ function play(gid, mods, btn, label = mods ? "Starting…" : "Taking mods out…
 function playButtons(gid, big) {
   const { on, paused } = modState(S.games[gid]), size = big ? " lg" : "";
   const p = el("button", { className: "btn play" + size, onclick: () => play(gid, true, p) }, icon("play"), paused ? "Play with mods" : "Play");
-  const v = (on || paused) && el("button", { className: "btn on-art" + size, onclick: () => play(gid, false, v) }, "Play without mods");
+  const v = on || paused ? el("button", { className: "btn on-art" + size, onclick: () => play(gid, false, v) }, "Play without mods") : null;
   return [p, v];
 }
 const openGame = id => { cur = id; renderSide(); renderMain(); };
 const cover = (appid, name) => img([STEAM_ART(appid, "library_600x900.jpg"), STEAM_ART(appid, "header.jpg")], "", () => el("span", { className: "cover-name", textContent: name }));
+
+let openMenu = null;
+function closeMenu() { openMenu?.remove(); openMenu = null; document.removeEventListener("click", closeMenu); }
+function gameMenu(anchor, id) {
+  if (openMenu) return closeMenu();
+  const g = S.games[id];
+  const item = (ic, label, fn, danger = false) => el("button", { className: "menu-item" + (danger ? " danger" : ""), role: "menuitem",
+    onclick: e => { e.stopPropagation(); closeMenu(); fn(); } }, icon(ic), label);
+  const m = el("div", { className: "menu", role: "menu", ariaLabel: g.name },
+    item("sites", "Change mod sites", () => openAdd(g.steam, id)),
+    item("folder", "Open game folder", () => api("open_folder", { game: id }).catch(e => toast(e.message, true))),
+    item("trash", "Remove from Loadout", () => removeGame(id), true));
+  document.body.append(m);
+  const r = anchor.getBoundingClientRect();
+  m.style.top = `${r.bottom + 6 + scrollY}px`;
+  m.style.left = `${Math.min(Math.max(8, r.left), innerWidth - m.offsetWidth - 8) + scrollX}px`;
+  openMenu = m;
+  setTimeout(() => document.addEventListener("click", closeMenu));  // any click outside closes it
+  m.querySelector("button").focus();
+}
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeMenu(); });
+async function removeGame(id) {
+  const g = S.games[id];
+  if (!confirm(`Remove ${g.name} from Loadout?\n\nIts mods are taken out and the game's original files put back. The game itself stays installed in Steam.`)) return;
+  try {
+    await api("remove_game", { game: id });
+    toast(`${g.name} removed from Loadout. Its files are back to how Steam installed them.`);
+    if (cur === id) cur = null;
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+}
 
 function named(name, className, ...kids) {  // data-name: what "Find a game" matches
   const t = el("div", { className }, ...kids);
@@ -1368,8 +1532,10 @@ function named(name, className, ...kids) {  // data-name: what "Find a game" mat
 function gameTile(id) {
   const g = S.games[id], [text, on] = statusOf(g);
   const pb = el("button", { className: "tile-play", ariaLabel: `Play ${g.name}`, title: "Play", onclick: () => play(id, true, pb, "…") }, icon("play"));
+  const mb = el("button", { className: "icon-btn on-art tile-more", ariaLabel: `More for ${g.name}`, title: "More", onclick: e => gameMenu(e.currentTarget, id) }, icon("more"));
   return named(g.name, "tile",
-    el("div", { className: "tile-art" }, el("button", { className: "cover", ariaLabel: `${g.name} mods`, onclick: () => openGame(id) }, cover(g.steam, g.name)), pb),
+    el("div", { className: "tile-art", oncontextmenu: e => { e.preventDefault(); gameMenu(mb, id); } },
+      el("button", { className: "cover", ariaLabel: `${g.name} mods`, onclick: () => openGame(id) }, cover(g.steam, g.name)), pb, mb),
     el("div", { className: "tile-name", textContent: g.name }),
     el("div", { className: "tile-meta" }, el("span", { className: "dot" + (on ? " on" : "") }), text));
 }
@@ -1423,12 +1589,23 @@ async function renderWelcome() {  // the library
 
 // ---- add game dialog ----
 const dlg = $("addGame");
-const options = (sel, items) => sel.replaceChildren(el("option", { value: "", textContent: "None" }), ...items.map(i => el("option", { value: i.id, textContent: i.name })));
-async function openAdd(appid = "") {
+let editing = null, dlgGames = [];
+function options(sel, items, site, current = "") {
+  if (current && !items.some(i => i.id === current)) items = [{ id: current, name: current }, ...items];  // keep a match the search didn't return
+  sel.replaceChildren(el("option", { value: "", textContent: items.length ? "None" : `Not on ${site}` }),
+    ...items.map(i => el("option", { value: i.id, textContent: i.name })));
+  sel.disabled = !items.length;
+  sel.value = editing ? current : (items[0]?.id || "");
+}
+async function openAdd(appid = "", edit = null) {
+  editing = edit;
   $("addGameForm").reset(); $("gMore").hidden = true; $("saveGame").disabled = true;
-  try { steamGames ||= await api("steam_games"); } catch (e) { return toast(e.message, true); }
-  $("gSteam").replaceChildren(el("option", { value: "", textContent: "Choose a game" }), ...steamGames.map(g => el("option", { value: g.id, textContent: g.name })));
-  $("gNone").hidden = steamGames.length > 0; $("gSteam").disabled = !steamGames.length;
+  $("gTitle").textContent = edit ? `Mod sites for ${S.games[edit].name}` : "Add a Steam game";
+  $("saveGame").textContent = edit ? "Save" : "Add game";
+  if (edit) dlgGames = [{ id: S.games[edit].steam, name: S.games[edit].name }];
+  else { try { dlgGames = steamGames ||= await api("steam_games"); } catch (e) { return toast(e.message, true); } }
+  $("gSteam").replaceChildren(el("option", { value: "", textContent: "Choose a game" }), ...dlgGames.map(g => el("option", { value: g.id, textContent: g.name })));
+  $("gNone").hidden = dlgGames.length > 0; $("gSteam").disabled = !dlgGames.length || !!edit;
   dlg.showModal();
   if (appid) { $("gSteam").value = appid; $("gSteam").onchange(); } else $("gSteam").focus();
 }
@@ -1461,21 +1638,27 @@ window.nxm = link => {
 $("home").onclick = $("libBtn").onclick = () => { cur = null; renderSide(); renderMain(); };
 $("closeGame").onclick = $("cancelGame").onclick = () => dlg.close();
 $("gSteam").onchange = () => {
-  const game = steamGames.find(g => g.id === $("gSteam").value);
+  const game = dlgGames.find(g => g.id === $("gSteam").value);
   $("gMore").hidden = true; $("saveGame").disabled = true;
   if (!game) return;
   busy($("saveGame"), "Finding mod sites…", async () => {
     const r = await api("find_game", { name: game.name });
     if ($("gSteam").value !== game.id) return;  // picked another game meanwhile
-    for (const [id, k] of [["gGB", "gamebanana"], ["gTS", "thunderstore"], ["gNX", "nexus"]]) {
-      options($(id), r[k]); $(id).selectedIndex = r[k].length ? 1 : 0;
-    }
+    for (const [id, k] of [["gGB", "gamebanana"], ["gTS", "thunderstore"], ["gNX", "nexus"]])
+      options($(id), r[k], NAMES[k], editing ? S.games[editing][k] || "" : "");
     $("gHint").hidden = !r.thunderstore.length;
     $("gMore").hidden = false;
   });
 };
-$("addGameForm").onsubmit = e => { e.preventDefault(); busy($("saveGame"), "Adding…", async () => {
-  const game = steamGames.find(g => g.id === $("gSteam").value);
+$("addGameForm").onsubmit = e => { e.preventDefault(); busy($("saveGame"), editing ? "Saving…" : "Adding…", async () => {
+  const links = { gamebanana: $("gGB").value, thunderstore: $("gTS").value, nexus: $("gNX").value };
+  if (editing) {
+    await api("set_sites", { game: editing, ...links });
+    dlg.close(); toast("Mod sites saved"); await refresh();
+    if (cur === editing) renderMain();
+    return;
+  }
+  const game = dlgGames.find(g => g.id === $("gSteam").value);
   const r = await api("add_game", { name: game.name, folder: game.folder, steam: game.id, gamebanana: $("gGB").value,
     thunderstore: $("gTS").value, nexus: $("gNX").value });
   dlg.close(); cur = r.id; await refresh();

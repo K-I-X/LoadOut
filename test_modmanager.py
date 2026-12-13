@@ -222,11 +222,46 @@ class Offline(Base):
         real = mm.open_url
         mm.open_url = lambda url, data=None: __import__("io").BytesIO(page)
         try:
-            hits = mm.steam_search({"steam": "255710"}, "road")
+            hits, more, total = mm.steam_search({"steam": "255710"}, "road", 1, "popular")
         finally:
             mm.open_url = real
         self.assertEqual(hits, [{"id": "42", "name": "Road & Rail", "desc": "", "icon": "https://img/a?b=1&c=2",
                                  "url": "https://steamcommunity.com/sharedfiles/filedetails/?id=42"}])
+        self.assertEqual((more, total), (False, None))
+
+    def test_game_matching_survives_trademarks_and_missing_sequels(self):
+        sites = {"EA SPORTS FC": [{"_idRow": 1, "_sName": "EA Sports FC 24"}, {"_idRow": 2, "_sName": "EA Sports FC 26"}]}
+        asked, real = [], (mm.get, mm.gql, mm.ts_communities)
+        mm.get = lambda url, _sName: asked.append(_sName) or {"_aRecords": sites.get(_sName, [])}
+        mm.gql = lambda q, f: {"games": {"nodes": [{"name": "EA Sports FC 27", "domainName": "easportsfc27"}] if f["name"][0]["value"] == "EA SPORTS FC 27" else []}}
+        mm.ts_communities = lambda: [{"id": "lethal-company", "name": "Lethal Company"}]
+        try:
+            r = mm.api_find_game("EA SPORTS FC™ 27")
+        finally:
+            mm.get, mm.gql, mm.ts_communities = real
+        self.assertEqual(asked[:2], ["EA SPORTS FC 27", "EA SPORTS FC"])
+        self.assertEqual([x["id"] for x in r["gamebanana"]], ["2", "1"])  # the newest of the series first
+        self.assertEqual(r["nexus"], [{"id": "easportsfc27", "name": "EA Sports FC 27"}])
+        self.assertEqual(r["thunderstore"], [])
+
+    def test_search_pages_mix_sites_and_load_more(self):
+        g = mm.state["games"][self.gid]
+        g.update(gamebanana="5", thunderstore="tc", steam="")  # steam="": no live Workshop request
+        fake = lambda tag, n, more: lambda g, text, page, sort: ([{"id": f"{tag}{page}-{i}", "name": "m"} for i in range(n)], more, 99)
+        real = mm.gb_search, mm.ts_search, mm.gh_search
+        mm.gb_search, mm.ts_search, mm.gh_search = fake("g", 3, True), fake("t", 1, False), fake("h", 2, False)
+        try:
+            first = mm.api_search(self.gid)
+            more = mm.api_search(self.gid, page=2, sources=["gamebanana"])
+        finally:
+            mm.gb_search, mm.ts_search, mm.gh_search = real
+        self.assertEqual([r["id"] for r in first["results"]], ["g1-0", "t1-0", "h1-0", "g1-1", "h1-1", "g1-2"])
+        self.assertEqual(first["more"], {"gamebanana": True, "thunderstore": False, "github": False})
+        self.assertEqual({r["source"] for r in more["results"]}, {"gamebanana"})
+        with self.assertRaises(mm.UserError):
+            mm.api_set_sites(self.gid, nexus="../x")
+        mm.api_set_sites(self.gid, gamebanana="26647", nexus="easportsfc27")
+        self.assertEqual((g["gamebanana"], g["nexus"], g["thunderstore"]), ("26647", "easportsfc27", ""))
 
 
 class Server(unittest.TestCase):
