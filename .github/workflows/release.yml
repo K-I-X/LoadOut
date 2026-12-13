@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # pack.py precompiles the stdlib, so it must run on the same minor version as the bundled runtime
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Get the Windows Python runtime
+        run: |
+          curl -fsSL -o python.nupkg https://api.nuget.org/v3-flatcontainer/python/3.13.17/python.3.13.17.nupkg
+          unzip -q python.nupkg -d python-win
+
+      - name: Build the launcher
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          x86_64-w64-mingw32-gcc -O2 -municode -Wall -o build/launcher.exe build/launcher.c -luser32 -s
+
+      - name: Pack and check Loadout.exe
+        run: |
+          mkdir -p dist
+          cd build
+          python pack.py ../python-win/tools launcher.exe ../dist/Loadout.exe
+          python pack.py --check ../dist/Loadout.exe
+
+      - name: Test
+        run: python -m unittest test_modmanager
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG=v1.0; fi
+          cat > notes.md <<'NOTES'
+          A mod manager for the Steam games on your Windows PC.
+
+          - Pick one of your installed Steam games and Loadout finds it on the mod sites
+          - One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub
+          - One-click install from GameBanana and Thunderstore, dependencies and BepInEx included
+          - Every game file a mod overwrites is backed up and put back when you turn the mod off
+
+          Download **Loadout.exe** below and double-click it. No Python needed. The first start takes a few seconds while it unpacks. The exe isn't signed, so Windows SmartScreen may warn: choose More info, then Run anyway.
+          NOTES
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Loadout.exe --clobber
+          else
+            gh release create "$TAG" dist/Loadout.exe --title "Loadout ${TAG#v}" --notes-file notes.md --target "$GITHUB_SHA"
+          fi
