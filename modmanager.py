@@ -178,6 +178,56 @@ def fomod(root, to):
     return True
 
 
+ADDONS = Path("game", "citadel", "addons")
+VPK_PART = re.compile(r"(.+)_(dir|\d{3})\.vpk", re.I)
+
+
+def deadlock_addons(root, dest, game_root):
+    """Deadlock loads mods only as pakNN_dir.vpk in game/citadel/addons, and two mods can't share a number.
+    Most downloads name theirs pak01_dir.vpk, so each mod gets the next free number."""
+    vpks = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".vpk")
+    if not vpks:
+        return False
+    taken = {p.name.lower() for p in (game_root / ADDONS).glob("*.vpk")}
+    taken |= {p.name.lower() for p in dest.parent.glob(f"*/{ADDONS.as_posix()}/*.vpk")}  # mods that are off
+    groups = {}  # a big mod can come in parts: x_dir.vpk, x_000.vpk, ... which keep their shared name
+    for p in vpks:
+        m = VPK_PART.fullmatch(p.name)
+        groups.setdefault(str(p.parent / m[1]) if m else str(p), []).append((m[2].lower() if m else "dir", p))
+    n = 1
+    for parts in groups.values():
+        while any(t.startswith(f"pak{n:02d}_") for t in taken):
+            n += 1
+        if n > 99:
+            raise UserError("Deadlock loads at most 99 mods. Remove some first.")
+        for part, p in parts:
+            copy_in(p, dest / ADDONS / f"pak{n:02d}_{part}.vpk")
+        taken.add(f"pak{n:02d}_dir.vpk")
+    return True
+
+
+GAMEINFO_LINE = "Game\t\t\t\tcitadel/addons  // added by Loadout so Deadlock loads mods"
+
+
+def deadlock_gameinfo(g, on=True):
+    """Deadlock reads game/citadel/addons only when gameinfo.gi lists it. Steam's game updates replace the
+    file, so this runs whenever a mod goes on and before every play. on=False takes the line out again."""
+    gi = Path(g["folder"], "game", "citadel", "gameinfo.gi")
+    if not gi.is_file():
+        return
+    text = gi.read_bytes().decode("utf-8", "replace")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    if on:
+        if re.search(r"^\s*Game\s+citadel/addons\b", text, re.M | re.I):
+            return
+        new = re.sub(r"(SearchPaths\s*\{[^\n]*\n)", lambda m: m[1] + "\t\t\t" + GAMEINFO_LINE + nl, text, count=1, flags=re.I)
+    else:
+        new = "".join(line for line in text.splitlines(keepends=True) if GAMEINFO_LINE not in line)
+    if new != text:
+        os.chmod(gi, stat.S_IREAD | stat.S_IWRITE)
+        gi.write_bytes(new.encode("utf-8"))
+
+
 def arrange(src, dest, game_root, name):
     """Copy an unpacked mod from src into dest (laid out like the game folder), working out where it goes."""
     root = src
@@ -191,6 +241,8 @@ def arrange(src, dest, game_root, name):
     names = {p.name.lower() for p in root.iterdir()}
     game = {p.name.lower(): p.name for p in game_root.iterdir()} if game_root.is_dir() else {}
     data = game.get("data") if (game_root / game.get("data", "-")).is_dir() else None
+    if (game_root / "game" / "citadel").is_dir() and deadlock_addons(root, dest, game_root):
+        return
     if "fomod" in names and fomod(root, dest / data if data else dest):
         return
     if names & game.keys():
@@ -269,6 +321,7 @@ def enable(gid, key):
         undo(root, bak, rec)  # leave the game folder exactly as it was
         raise
     g["mods"][key].update(rec, enabled=True)
+    deadlock_gameinfo(g)
 
 
 def disable(gid, key):
@@ -502,7 +555,39 @@ def steam_games(root):
 
 # ---------- API used by the page (every api_* function is reachable as POST /api/<name>) ----------
 
+def relayout_deadlock(gid):
+    """Mods installed before Loadout knew Deadlock's layout sit where Deadlock never looks: move them into addons."""
+    g = state["games"][gid]
+    if not Path(g["folder"], "game", "citadel").is_dir():
+        return
+    for key, m in list(g["mods"].items()):
+        src = lib(gid, key)
+        vpks = [f for f in files_of(src) if f.lower().endswith(".vpk")] if src.is_dir() else []
+        if not vpks or all([p.lower() for p in Path(f).parts[:-1]] == ["game", "citadel", "addons"] for f in vpks):
+            continue
+        on = m["enabled"]
+        if on:
+            disable(gid, key)
+        new = lib(gid, key + ".new")
+        rmtree_quiet(new)
+        deadlock_addons(src, new, Path(g["folder"]))
+        rmtree_quiet(src)
+        new.rename(src)
+        if on:
+            try:
+                enable(gid, key)
+            except UserError:
+                pass  # clashes with a mod that is on: it stays off and shows so under Installed
+        save()
+
+
+RELAID = set()
+
+
 def api_state():
+    for gid in set(state["games"]) - RELAID:  # once per game per start
+        relayout_deadlock(gid)
+        RELAID.add(gid)
     return {**state, "nexus_key": bool(state.get("nexus_key"))}  # the page never needs the key itself
 
 
@@ -637,6 +722,7 @@ def api_remove_game(game):
         if m["enabled"]:
             disable(game, key)
             save()
+    deadlock_gameinfo(state["games"][game], on=False)
     rmtree_quiet(lib(game))
     rmtree_quiet(HOME / "backup" / game)
     del state["games"][game]
@@ -859,6 +945,7 @@ def api_update(game, key, job=""):
 
 
 def api_add_file(game, path, subfolder="", unpack_archives=True):
+    g = state["games"][game]
     src = Path(os.path.expandvars(path.strip().strip('"'))).expanduser()
     sub = PureWindowsPath(subfolder.strip())
     if not src.exists():
@@ -868,7 +955,9 @@ def api_add_file(game, path, subfolder="", unpack_archives=True):
 
     def fetch(dest, tmp):
         to = dest.joinpath(*sub.parts)
-        if src.is_dir():
+        if not sub.parts and unpack_archives:  # no folder given: work it out like a download
+            arrange(src, dest, Path(g["folder"]), src.stem) if src.is_dir() else install_file(src, dest, tmp, g, src.stem)
+        elif src.is_dir():
             shutil.copytree(src, to, dirs_exist_ok=True)
         elif unpack_archives:
             place(src, to)
@@ -907,6 +996,8 @@ def api_play(game, mods=True):
                 except UserError as e:
                     notes.append(f"{g['mods'][key]['name']} stayed off: {e}")
         g["paused"] = []
+        if any(m["enabled"] for m in g["mods"].values()):
+            deadlock_gameinfo(g)  # a game update may have put the original gameinfo.gi back
     else:
         on = [k for k, m in g["mods"].items() if m["enabled"]]
         for key in on:
@@ -1978,7 +2069,8 @@ function fileForm() {
     el("p", { className: "help", textContent: "For mods from Nexus Mods, ModDB and other sites: download the mod, then add it here." }),
     el("label", { className: "field" }, el("span", { textContent: "File or folder" }), path,
       el("span", { className: "help", textContent: "In File Explorer, Shift + right-click the file and choose Copy as path" })),
-    el("label", { className: "field" }, el("span", { textContent: "Subfolder of the game (optional)" }), sub),
+    el("label", { className: "field" }, el("span", { textContent: "Subfolder of the game (optional)" }), sub,
+      el("span", { className: "help", textContent: "Leave it empty and Loadout puts the files where the game loads them" })),
     el("label", { className: "check" }, unpack, "Unpack .zip, .rar and .7z files"), el("div", {}, add));
 }
 

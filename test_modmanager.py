@@ -179,6 +179,59 @@ class Offline(Base):
         with self.assertRaises(mm.UserError):
             mm.arrange(src, self.tmp / "out", self.game, "evil")
 
+    def test_deadlock_mods_go_to_addons_and_gameinfo_lists_them(self):
+        citadel = self.game / "game" / "citadel"
+        citadel.mkdir(parents=True)
+        original = "SearchPaths\r\n\t\t{\r\n\t\t\tMod\t\t\t\tcitadel\r\n\t\t\tGame\t\t\t\tcitadel\r\n\t\t}\r\n"
+        (citadel / "gameinfo.gi").write_text(original, newline="")
+        addons, gi = citadel / "addons", citadel / "gameinfo.gi"
+
+        def add(zipname, files):
+            with zipfile.ZipFile(self.tmp / zipname, "w") as z:
+                for rel in files:
+                    z.writestr(rel, rel)
+            mm.api_add_file(self.gid, str(self.tmp / zipname))
+
+        # installed by an older Loadout, which left it in the game folder's root
+        (self.tmp / "old").mkdir()
+        (self.tmp / "old" / "pak01_dir.vpk").write_text("old")
+        mm.api_add_file(self.gid, str(self.tmp / "old"), unpack_archives=False)
+        self.assertTrue((self.game / "pak01_dir.vpk").exists())
+        mm.RELAID.discard(self.gid)
+        mm.api_state()  # moves it where Deadlock looks
+        self.assertEqual((addons / "pak01_dir.vpk").read_text(), "old")
+        self.assertFalse((self.game / "pak01_dir.vpk").exists())
+        mm.api_delete(self.gid, "file-old")
+
+        add("hud.zip", ["Cool HUD/pak01_dir.vpk"])
+        add("skin.zip", ["pak01_dir.vpk", "readme.txt"])  # same name as the first: gets the next number
+        self.assertEqual(sorted(p.name for p in addons.iterdir()), ["pak01_dir.vpk", "pak02_dir.vpk"])
+        self.assertEqual((addons / "pak01_dir.vpk").read_text(), "Cool HUD/pak01_dir.vpk")
+        text = gi.read_bytes().decode()
+        self.assertEqual(text.count("citadel/addons"), 1)
+        self.assertTrue(text.startswith("SearchPaths\r\n\t\t{\r\n\t\t\tGame\t\t\t\tcitadel/addons"), text)  # first: mods win
+        self.assertNotIn("\n\n", text.replace("\r\n", "\n").replace("\r", ""))
+
+        gi.write_text(original, newline="")  # a Steam update put the original back
+        real = mm.launch
+        mm.launch = lambda appid: None
+        try:
+            mm.api_play(self.gid)
+        finally:
+            mm.launch = real
+        self.assertIn("citadel/addons", gi.read_text())
+
+        hud = next(k for k, m in mm.state["games"][self.gid]["mods"].items() if "hud" in k)
+        mm.api_toggle(self.gid, hud)  # off: its pak01 is still its own when it comes back on
+        add("map.zip", ["big_dir.vpk", "big_000.vpk"])  # a mod in parts keeps the parts together
+        self.assertEqual(sorted(p.name for p in addons.iterdir()), ["pak02_dir.vpk", "pak03_000.vpk", "pak03_dir.vpk"])
+        mm.api_toggle(self.gid, hud)
+        self.assertTrue((addons / "pak01_dir.vpk").exists())
+
+        mm.api_remove_game(self.gid)
+        self.assertEqual(gi.read_bytes().decode(), original)
+        self.assertFalse(any(addons.iterdir()))
+
     def test_github_is_not_a_source(self):
         with self.assertRaises(mm.UserError):
             mm.api_install(self.gid, "github", "someone/Tool")
