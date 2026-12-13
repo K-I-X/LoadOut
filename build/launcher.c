@@ -1,5 +1,5 @@
 // Loadout.exe: unpacks the Python runtime + app appended to this exe (once per build)
-// into %LOCALAPPDATA%\ModManager\app-<build id>, then runs it in this console window.
+// into %LOCALAPPDATA%\ModManager\app-<build id>, then runs it with pythonw.exe: no console, the app opens its own window.
 // Payload layout, written by pack.py:
 //   records: u32 name_len, name (utf-8, '/' separated), u64 data_len, data
 //   footer:  u64 payload_start, char build_id[16], char magic[8] = "MODMGR01"
@@ -65,7 +65,6 @@ int wmain(void) {
 
     // .complete is written last, so a run interrupted mid-unpack just unpacks again
     if (GetFileAttributesW(done) == INVALID_FILE_ATTRIBUTES) {
-        wprintf(L"First start: unpacking Loadout...\n");
         swprintf(cmd, MAX_PATH * 6, L"%ls\\x", dir);
         make_parents(cmd);
         if (!extract(f, (int64_t)foot.start, end, dir)) return fail(L"Couldn't unpack Loadout. Is the disk full?");
@@ -74,17 +73,12 @@ int wmain(void) {
     }
     fclose(f);
 
-    swprintf(cmd, MAX_PATH * 6, L"\"%ls\\python.exe\" \"%ls\\modmanager.py\"", dir, dir);
+    swprintf(cmd, MAX_PATH * 6, L"\"%ls\\pythonw.exe\" \"%ls\\modmanager.py\"", dir, dir);
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi))
         return fail(L"Couldn't start Loadout.");
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    if (code) {  // keep the window open so the error stays readable
-        wprintf(L"\nPress Enter to close.");
-        getwchar();
-    }
-    return (int)code;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;  // modmanager.py shows its own errors in a message box
 }

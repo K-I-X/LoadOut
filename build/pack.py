@@ -41,7 +41,7 @@ def stdlib_zip(lib, ver):
 def files(tools, app):
     ver = "".join(map(str, sys.version_info[:2]))
     assert (tools / f"python{ver}.dll").exists(), f"runtime isn't Python {sys.version_info[:2]}: .pyc files would not load"
-    for name in ["python.exe", f"python{ver}.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"]:
+    for name in ["python.exe", "pythonw.exe", f"python{ver}.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"]:
         yield name, (tools / name).read_bytes()
     for p in sorted((tools / "DLLs").iterdir()):
         if p.name not in SKIP_DLL and p.suffix in (".pyd", ".dll"):

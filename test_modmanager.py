@@ -72,6 +72,25 @@ class Offline(Base):
         mm.api_remove_game(self.gid)
         self.assertEqual((self.game / "orig.dll").read_text(), "original")
 
+    def test_play_without_mods_then_with_mods(self):
+        mm.api_add_file(self.gid, str(self.mod_dir("a", {"orig.dll": "patched"})))
+        mm.api_add_file(self.gid, str(self.mod_dir("b", {"b.txt": "b"})))
+        mm.api_toggle(self.gid, "file-b")  # b is off by choice and must stay off
+        launched, real = [], mm.launch
+        mm.launch = launched.append
+        try:
+            mm.api_play(self.gid, mods=False)
+            self.assertEqual((self.game / "orig.dll").read_text(), "original")
+            self.assertEqual(mm.state["games"][self.gid]["paused"], ["file-a"])
+            mm.api_play(self.gid, mods=False)  # twice in a row keeps the list
+            mm.api_play(self.gid)
+        finally:
+            mm.launch = real
+        self.assertEqual((self.game / "orig.dll").read_text(), "patched")
+        self.assertFalse((self.game / "b.txt").exists())
+        self.assertEqual(mm.state["games"][self.gid]["paused"], [])
+        self.assertEqual(launched, ["1", "1", "1"])
+
     def test_thunderstore_layout_and_dependencies(self):
         packages = {  # zip layouts seen on Thunderstore
             "BepInEx/BepInExPack": {"BepInExPack/winhttp.dll": "", "BepInExPack/BepInEx/core/BepInEx.dll": "", "icon.png": ""},
@@ -153,6 +172,16 @@ class Server(unittest.TestCase):
         self.assertEqual(call("/api/state", {"X-Token": "wrong"}, b"{}")[0], 403)
         code, body = call("/api/state", {"X-Token": mm.TOKEN}, b"{}")
         self.assertEqual((code, list(json.loads(body))), (200, ["games"]))
+        srv.shutdown()
+
+    def test_second_start_finds_the_running_copy(self):
+        mm.HOME.mkdir(parents=True, exist_ok=True)
+        (mm.HOME / "instance.json").write_text('{"port": 9, "token": "x"}')  # left over from a crash
+        self.assertIsNone(mm.running_instance())
+        srv = mm.ThreadingHTTPServer(("127.0.0.1", 0), mm.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        (mm.HOME / "instance.json").write_text(json.dumps({"port": srv.server_port, "token": mm.TOKEN}))
+        self.assertEqual(mm.running_instance(), f"http://127.0.0.1:{srv.server_port}/?t={mm.TOKEN}")
         srv.shutdown()
 
 

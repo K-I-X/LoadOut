@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -475,9 +476,39 @@ def api_add_file(game, path, subfolder="", unpack_archives=True):
 
 
 def api_toggle(game, key):
-    (disable if state["games"][game]["mods"][key]["enabled"] else enable)(game, key)
+    g = state["games"][game]
+    (disable if g["mods"][key]["enabled"] else enable)(game, key)
+    if key in g.get("paused", []):  # you chose this one by hand now
+        g["paused"].remove(key)
     save()
     return {}
+
+
+def launch(appid):
+    os.startfile(f"steam://rungameid/{int(appid)}")  # Steam starts the game the way its Play button does
+
+
+def api_play(game, mods=True):
+    """Start the game through Steam. mods=False takes every mod out of the game first and
+    remembers them in "paused"; the next play with mods puts them back."""
+    g, notes = state["games"][game], []
+    if mods:
+        for key in g.get("paused", []):
+            if key in g["mods"] and not g["mods"][key]["enabled"]:
+                try:
+                    enable(game, key)
+                except UserError as e:
+                    notes.append(f"{g['mods'][key]['name']} stayed off: {e}")
+        g["paused"] = []
+    else:
+        on = [k for k, m in g["mods"].items() if m["enabled"]]
+        for key in on:
+            disable(game, key)
+        g["paused"] = sorted(set(g.get("paused", [])) | set(on))
+    g["played"] = int(time.time())
+    save()
+    launch(g["steam"])
+    return {"notes": notes}
 
 
 def api_delete(game, key):
@@ -529,17 +560,57 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def alert(msg):
+    import ctypes  # there's no console to print to: Loadout runs windowless
+    ctypes.windll.user32.MessageBoxW(None, msg, "Loadout", 0x10)
+
+
+def edge():
+    for base in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        exe = Path(os.environ.get(base, "")) / "Microsoft/Edge/Application/msedge.exe"
+        if os.environ.get(base) and exe.is_file():
+            return exe
+
+
+def open_window(url):
+    """Show the page as its own app window (Edge app mode: no tabs, no address bar) and
+    return the window's process, or None if Edge is missing and a browser tab was used."""
+    exe = edge()
+    if not exe:
+        webbrowser.open(url)
+        return None
+    return subprocess.Popen([str(exe), f"--app={url}", f"--user-data-dir={HOME / 'window'}",
+                             "--no-first-run", "--no-default-browser-check", "--window-size=1320,880"])
+
+
+def running_instance():
+    try:
+        info = json.loads((HOME / "instance.json").read_text())
+        url = f"http://127.0.0.1:{int(info['port'])}/?t={info['token']}"
+        with urllib.request.urlopen(url, timeout=2):
+            return url
+    except Exception:
+        return None
+
+
 def main():
     if os.name != "nt":
         sys.exit("Loadout runs on Windows only.")
     if sys.version_info < (3, 12):
-        sys.exit("Loadout needs Python 3.12 or newer: https://www.python.org/downloads/")
+        return alert("Loadout needs Python 3.12 or newer: https://www.python.org/downloads/")
     HOME.mkdir(parents=True, exist_ok=True)
+    if url := running_instance():  # one Loadout at a time: two would overwrite each other's mod list
+        open_window(url)
+        return
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    url = f"http://127.0.0.1:{srv.server_port}/?t={TOKEN}"
-    print(f"Loadout is open in your browser:\n{url}\n\nKeep this window open while you use it. Close it to quit.")
-    webbrowser.open(url)
-    srv.serve_forever()
+    (HOME / "instance.json").write_text(json.dumps({"port": srv.server_port, "token": TOKEN}))
+    win = open_window(f"http://127.0.0.1:{srv.server_port}/?t={TOKEN}")
+    if not win:
+        return srv.serve_forever()  # shortcut: in a browser tab there's no window to watch, so it runs until sign-out
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    win.wait()  # this profile's Edge process lives until its last Loadout window closes
+    with LOCK:  # let a running install finish before quitting
+        pass
 
 
 PAGE = r"""<!doctype html>
@@ -585,7 +656,9 @@ a { color:inherit; }
 .game[aria-current=true] .game-name { color:var(--text); }
 .count { font:12px/16px var(--mono); color:var(--muted); font-variant-numeric:tabular-nums; }
 .side-add { color:var(--text2); margin-top:8px; }
-.side-add .slot { width:56px; display:grid; place-items:center; flex:none; color:var(--muted); }
+.slot { width:56px; display:grid; place-items:center; flex:none; color:var(--muted); }
+.nav-lib { margin-top:20px; }
+.nav-lib[aria-current=true] .slot { color:var(--accent); }
 main { min-width:0; }
 
 /* buttons */
@@ -674,6 +747,54 @@ main { min-width:0; }
 .check { display:flex; align-items:center; gap:8px; color:var(--text2); }
 .check input { width:16px; height:16px; margin:0; accent-color:var(--accent); }
 
+/* play */
+.actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.btn.play { background:var(--accent); color:var(--accent-ink); border-color:transparent; box-shadow:inset 0 1px 0 rgba(255,255,255,.35); }
+.btn.play:hover { background:#f6b55a; }
+.btn.play .i { fill:currentColor; }
+.btn.lg { height:44px; padding:0 20px; font-size:15px; border-radius:10px; }
+.btn.on-art { background:rgba(20,20,21,.72); border-color:var(--line2); }
+.btn.on-art:hover { background:rgba(43,43,46,.9); }
+.dot { width:8px; height:8px; flex:none; border-radius:4px; background:var(--muted); }
+.dot.on { background:var(--accent); box-shadow:0 0 0 3px rgba(240,164,58,.18); }
+
+/* library: spotlight on the last game played, then the cover wall */
+.lib { max-width:1600px; padding-bottom:64px; animation:rise .4s var(--ease); }
+.spot { position:relative; display:flex; flex-direction:column; justify-content:flex-end; align-items:flex-start; gap:16px; min-height:420px; padding:48px 32px 32px; overflow:hidden; background:var(--card); }
+.spot-art { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:center 25%; }
+.spot::after { content:""; position:absolute; inset:0;
+  background:linear-gradient(90deg, rgba(20,20,21,.88) 0%, rgba(20,20,21,.45) 40%, rgba(20,20,21,0) 70%), linear-gradient(to bottom, rgba(20,20,21,0) 45%, var(--bg) 100%); }
+.spot > :not(.spot-art) { position:relative; z-index:1; }
+.spot-kicker { margin:0; font:12px/16px var(--mono); color:var(--text2); }
+.spot-logo { display:block; max-width:min(380px, 80%); max-height:150px; object-fit:contain; object-position:left bottom; filter:drop-shadow(0 4px 24px rgba(0,0,0,.6)); }
+.spot h1 { max-width:16ch; margin:0; font-size:44px; line-height:1.08; font-weight:600; letter-spacing:-.02em; }
+.spot-meta { display:flex; align-items:center; gap:10px; font:13px/20px var(--mono); color:var(--text2); }
+.lib-sec { padding:40px 32px 0; }
+.lib-head { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:16px; }
+.lib-head h2 { display:flex; align-items:baseline; gap:10px; margin:0; font-size:18px; line-height:24px; font-weight:600; }
+.find { display:flex; align-items:center; gap:8px; width:240px; height:36px; padding:0 12px; background:var(--card); border:1px solid var(--line); border-radius:8px; color:var(--muted); }
+.find:focus-within { border-color:var(--line2); }
+.find input { flex:1; min-width:0; border:0; background:none; outline:none; color:var(--text); }
+.tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(168px, 1fr)); gap:24px 16px; }
+.tile { min-width:0; }
+.tile-art { position:relative; }
+.tile .cover { display:block; width:100%; }
+.tile-play { position:absolute; right:10px; bottom:10px; display:grid; place-items:center; width:44px; height:44px; padding:0; border:0; border-radius:22px; background:var(--accent); color:var(--accent-ink); box-shadow:0 6px 20px rgba(0,0,0,.45); cursor:pointer;
+  opacity:0; transform:translateY(4px); transition:opacity .15s var(--ease), transform .15s var(--ease), background-color .15s var(--ease); }
+.tile-play .i { width:18px; height:18px; margin-left:2px; fill:currentColor; }
+.tile-play:hover { background:#f6b55a; }
+.tile-play:active { transform:scale(.94); }
+.tile-art:hover .tile-play, .tile-play:focus-visible, .tile-play:disabled { opacity:1; transform:none; }
+.tile-name { margin-top:10px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:500; }
+.tile-meta { display:flex; align-items:center; gap:8px; margin-top:2px; font:12px/16px var(--mono); color:var(--muted); }
+.tile-meta .dot { width:6px; height:6px; border-radius:3px; box-shadow:none; }
+.tile.new .cover img { opacity:.5; filter:saturate(.4); transition:opacity .2s var(--ease), filter .2s var(--ease); }
+.tile.new:hover .cover img, .tile.new .cover:focus-visible img { opacity:1; filter:none; }
+.tile.new .tag { opacity:0; transition:opacity .15s var(--ease); }
+.tile.new:hover .tag, .tile.new .cover:focus-visible .tag { opacity:1; }
+@media (hover:none) { .tile-play, .tile.new .tag { opacity:1; transform:none; } }
+.danger-zone { display:flex; justify-content:flex-end; margin-top:24px; }
+
 /* first run: the Steam library as a shelf */
 .welcome { max-width:1440px; padding:64px 32px; animation:rise .4s var(--ease); }
 .welcome h1 { max-width:20ch; margin:0; font-size:36px; line-height:1.15; font-weight:600; letter-spacing:-.02em; }
@@ -709,6 +830,12 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
   .panel { padding:16px 16px 48px; }
   .welcome { padding:32px 16px; }
   .welcome h1 { font-size:28px; }
+  .spot { min-height:340px; padding:32px 16px 24px; }
+  .spot h1 { font-size:32px; }
+  .lib-sec { padding:32px 16px 0; }
+  .lib-head { flex-wrap:wrap; }
+  .find { width:100%; }
+  .tiles { grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:20px 12px; }
   .grid { grid-template-columns:1fr; }
 }
 @media (prefers-reduced-motion:reduce) { *, *::before, *::after { transition:none !important; animation:none !important; } }
@@ -718,6 +845,7 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 <div class="app">
   <aside class="side">
     <button class="brand" id="home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>Loadout</button>
+    <button class="game nav-lib" id="libBtn"><span class="slot"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg></span><span class="game-name">Library</span></button>
     <div class="side-label" id="gamesLabel" hidden>Your games</div>
     <nav id="games" aria-labelledby="gamesLabel"></nav>
     <button class="game side-add" id="addGameBtn"><span class="slot"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span>Add a Steam game</button>
@@ -761,12 +889,13 @@ const ICONS = {  // lucide
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
   ext: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  play: '<polygon points="6 3 20 12 6 21 6 3"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
 };
 const STEAM_ART = (appid, file) => `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/${file}`;
 
 let S = { games: {} }, cur = null, shown = null, tab = "search", results = [], notes = [], filter = "all", steamGames = null;
-let heroMeta, instCount, panels = {}, tabBtns = {}, installedBox, gridBox, filtersBox, statusLine, searchInput, searchBtn;
+let heroMeta, heroActions, instCount, panels = {}, tabBtns = {}, installedBox, gridBox, filtersBox, statusLine, searchInput, searchBtn;
 const $ = id => document.getElementById(id);
 
 async function api(fn, body = {}) {
@@ -817,6 +946,7 @@ async function refresh() {
 
 function renderSide() {
   const ids = Object.keys(S.games);
+  $("libBtn").ariaCurrent = String(!cur);
   $("gamesLabel").hidden = !ids.length;
   $("games").replaceChildren(...ids.map(id => {
     const g = S.games[id], n = Object.keys(g.mods).length;
@@ -836,7 +966,7 @@ function renderMain() {
   }) });
   const hero = el("header", { className: "hero" + (g.steam ? "" : " plain") },
     g.steam && img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "hero-art", () => { hero.classList.add("plain"); return ""; }),
-    el("div", {}, el("h1", { textContent: g.name }), heroMeta = el("p", { className: "meta" })), removeGame);
+    el("div", {}, el("h1", { textContent: g.name }), heroMeta = el("p", { className: "meta" })), heroActions = el("div", { className: "actions" }));
 
   const TABS = [["search", "Search mods"], ["installed", "Installed"], ["file", "Add a file"]];
   const tabs = el("div", { className: "tabs", role: "tablist" }, ...TABS.map(([k, label]) =>
@@ -856,7 +986,7 @@ function renderMain() {
       ". Download a mod there, then add it under Add a file."));
 
   installedBox = el("div");
-  panels.installed = el("section", { className: "panel", role: "tabpanel" }, installedBox);
+  panels.installed = el("section", { className: "panel", role: "tabpanel" }, installedBox, el("div", { className: "danger-zone" }, removeGame));
   panels.file = el("section", { className: "panel", role: "tabpanel" }, fileForm());
 
   $("main").replaceChildren(hero, tabs, panels.search, panels.installed, panels.file);
@@ -923,7 +1053,10 @@ function card(m) {
 
 function renderInstalled() {
   const g = S.games[cur], mods = Object.entries(g.mods), on = mods.filter(([, m]) => m.enabled).length;
-  heroMeta.textContent = mods.length ? `${plural(mods.length, "mod")} installed · ${on} on` : "No mods installed yet";
+  const paused = modState(g).paused;
+  heroMeta.textContent = paused ? `${plural(paused, "mod")} taken out for a clean run · Play puts them back`
+    : mods.length ? `${plural(mods.length, "mod")} installed · ${on} on` : "No mods installed yet";
+  heroActions.replaceChildren(...playButtons(cur, false));
   instCount.textContent = mods.length || "";
   if (!mods.length) {
     return installedBox.replaceChildren(el("div", { className: "empty" }, el("p", { textContent: "No mods installed yet" }),
@@ -964,21 +1097,99 @@ function fileForm() {
     el("label", { className: "check" }, unpack, "Unpack .zip, .rar and .7z files"), el("div", {}, add));
 }
 
-async function renderWelcome() {
-  const shelf = el("div", { className: "shelf" });
-  $("main").replaceChildren(el("div", { className: "welcome" },
-    el("h1", { textContent: "Mods for the Steam games on this PC" }),
-    el("p", { textContent: "Search GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub at once. Install with one click, and turn a mod off to get the game's original files back." }),
-    el("div", { className: "shelf-label", textContent: "Pick a game to start" }), shelf));
-  try {
-    steamGames = await api("steam_games");
-  } catch (e) { return toast(e.message, true); }
-  if (!steamGames.length) return shelf.replaceWith(el("p", { className: "help", textContent: "No installed Steam games found. Install a game in Steam, then restart Loadout." }));
-  const added = Object.fromEntries(Object.entries(S.games).map(([id, g]) => [g.steam, id]));
-  shelf.replaceChildren(...steamGames.map(sg => el("button", { className: "cover", ariaLabel: sg.name, title: sg.name,
-      onclick: () => added[sg.id] ? (cur = added[sg.id], renderSide(), renderMain()) : openAdd(sg.id) },
-    img([STEAM_ART(sg.id, "library_600x900.jpg"), STEAM_ART(sg.id, "header.jpg")], "", () => el("span", { className: "cover-name", textContent: sg.name })),
-    added[sg.id] && el("span", { className: "tag", textContent: "Added" }))));
+function modState(g) {
+  const mods = Object.values(g.mods);
+  return { total: mods.length, on: mods.filter(m => m.enabled).length, paused: (g.paused || []).filter(k => k in g.mods).length };
+}
+function statusOf(g) {
+  const { total, on, paused } = modState(g);
+  if (paused) return [`${plural(paused, "mod")} paused`, false];
+  if (!total) return ["No mods yet", false];
+  return [on ? `${plural(on, "mod")} on` : `${plural(total, "mod")}, all off`, on > 0];
+}
+function ago(ts) {
+  const days = Math.floor((Date.now() / 1000 - ts) / 86400);
+  if (days < 1) return "today";
+  if (days < 2) return "yesterday";
+  if (days < 14) return `${days} days ago`;
+  return new Date(ts * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+function play(gid, mods, btn, label = mods ? "Starting…" : "Taking mods out…") {
+  const name = S.games[gid].name;
+  return busy(btn, label, async () => {
+    const r = await api("play", { game: gid, mods });
+    toast(r.notes.join("\n") || (mods ? `${name} is starting in Steam` : `${name} is starting without mods. Press Play with mods next time to put them back.`), r.notes.length > 0);
+    await refresh();
+  });
+}
+function playButtons(gid, big) {
+  const { on, paused } = modState(S.games[gid]), size = big ? " lg" : "";
+  const p = el("button", { className: "btn play" + size, onclick: () => play(gid, true, p) }, icon("play"), paused ? "Play with mods" : "Play");
+  const v = (on || paused) && el("button", { className: "btn on-art" + size, onclick: () => play(gid, false, v) }, "Play without mods");
+  return [p, v];
+}
+const openGame = id => { cur = id; renderSide(); renderMain(); };
+const cover = (appid, name) => img([STEAM_ART(appid, "library_600x900.jpg"), STEAM_ART(appid, "header.jpg")], "", () => el("span", { className: "cover-name", textContent: name }));
+
+function named(name, className, ...kids) {  // data-name: what "Find a game" matches
+  const t = el("div", { className }, ...kids);
+  t.dataset.name = name.toLowerCase();
+  return t;
+}
+function gameTile(id) {
+  const g = S.games[id], [text, on] = statusOf(g);
+  const pb = el("button", { className: "tile-play", ariaLabel: `Play ${g.name}`, title: "Play", onclick: () => play(id, true, pb, "…") }, icon("play"));
+  return named(g.name, "tile",
+    el("div", { className: "tile-art" }, el("button", { className: "cover", ariaLabel: `${g.name} mods`, onclick: () => openGame(id) }, cover(g.steam, g.name)), pb),
+    el("div", { className: "tile-name", textContent: g.name }),
+    el("div", { className: "tile-meta" }, el("span", { className: "dot" + (on ? " on" : "") }), text));
+}
+function newTile(sg) {
+  return named(sg.name, "tile new",
+    el("div", { className: "tile-art" }, el("button", { className: "cover", ariaLabel: `Add ${sg.name}`, onclick: () => openAdd(sg.id) },
+      cover(sg.id, sg.name), el("span", { className: "tag", textContent: "Add" }))),
+    el("div", { className: "tile-name", textContent: sg.name }),
+    el("div", { className: "tile-meta", textContent: "Not added" }));
+}
+function section(title, n, tiles, extra) {
+  return el("section", { className: "lib-sec" },
+    el("div", { className: "lib-head" }, el("h2", {}, title, el("span", { className: "count", textContent: n })), extra),
+    el("div", { className: "tiles" }, ...tiles));
+}
+
+async function renderWelcome() {  // the library
+  const box = el("div", { className: "lib" });
+  $("main").replaceChildren(box);
+  try { steamGames ||= await api("steam_games"); } catch (e) { toast(e.message, true); }
+  if (cur) return;  // opened a game while Steam was being read
+  const ids = Object.keys(S.games).sort((a, b) => (S.games[b].played || 0) - (S.games[a].played || 0));
+  const added = new Set(ids.map(id => S.games[id].steam));
+  const rest = (steamGames || []).filter(sg => !added.has(sg.id));
+
+  if (!ids.length) {
+    box.className = "welcome";
+    box.append(el("h1", { textContent: "Mods for the Steam games on this PC" }),
+      el("p", { textContent: "Search GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub at once. Install with one click, play with or without mods, and turn a mod off to get the game's original files back." }),
+      rest.length ? el("div", {}, el("div", { className: "shelf-label", textContent: "Pick a game to start" }), el("div", { className: "tiles" }, ...rest.map(newTile)))
+        : el("p", { className: "help", textContent: "No installed Steam games found. Install a game in Steam, then restart Loadout." }));
+    return;
+  }
+
+  const fid = ids[0], g = S.games[fid], [text, on] = statusOf(g);
+  const logo = img(STEAM_ART(g.steam, "logo.png"), "spot-logo", () => el("h1", { textContent: g.name }));
+  logo.alt = g.name; logo.loading = "eager";
+  const manage = el("button", { className: "btn on-art lg", textContent: "Mods", onclick: () => openGame(fid) });
+  box.append(el("section", { className: "spot" },
+    img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "spot-art", () => ""),
+    el("p", { className: "spot-kicker", textContent: g.played ? `Last played ${ago(g.played)}` : "Ready to play" }),
+    logo,
+    el("div", { className: "spot-meta" }, el("span", { className: "dot" + (on ? " on" : "") }), text),
+    el("div", { className: "actions" }, ...playButtons(fid, true), manage)));
+
+  const find = el("label", { className: "find" }, icon("search"), el("input", { type: "search", placeholder: "Find a game", ariaLabel: "Find a game",
+    oninput: e => { const q = e.target.value.trim().toLowerCase(); for (const t of box.querySelectorAll(".tile")) t.hidden = !t.dataset.name.includes(q); } }));
+  box.append(section("Your games", ids.length, ids.map(gameTile), ids.length + rest.length > 8 && find));
+  if (rest.length) box.append(section("On this PC", rest.length, rest.map(newTile)));
 }
 
 // ---- add game dialog ----
@@ -993,7 +1204,7 @@ async function openAdd(appid = "") {
   if (appid) { $("gSteam").value = appid; $("gSteam").onchange(); } else $("gSteam").focus();
 }
 $("addGameBtn").onclick = () => openAdd();
-$("home").onclick = () => { cur = null; renderSide(); renderMain(); };
+$("home").onclick = $("libBtn").onclick = () => { cur = null; renderSide(); renderMain(); };
 $("closeGame").onclick = $("cancelGame").onclick = () => dlg.close();
 $("gSteam").onchange = () => {
   const game = steamGames.find(g => g.id === $("gSteam").value);
@@ -1023,4 +1234,8 @@ refresh().catch(e => toast(e.message, true));
 """
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        alert(f"Loadout stopped: {type(e).__name__}: {e}")
+        raise
