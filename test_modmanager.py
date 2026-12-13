@@ -1,4 +1,5 @@
 import json
+import shutil
 import os
 import tempfile
 import threading
@@ -174,6 +175,57 @@ class Offline(Base):
         finally:
             mm.get, mm.download = real_get, real_download
 
+    def test_each_engine_gets_mods_where_it_loads_them(self):
+        cases = [  # (the game's folder, what's in the download) -> where it must land
+            (["Pal/Content/Paks/Pal-Windows.pak", "Engine/Binaries/x.dll", "Pal/Binaries/Win64/ue4ss/Mods/mods.txt"],
+             {"Better Pals v2/BetterPals_P.pak": "", "Better Pals v2/readme.txt": ""}, ["Pal/Content/Paks/~mods/BetterPals_P.pak"]),
+            (["Pal/Content/Paks/Pal-Windows.pak", "Pal/Binaries/Win64/ue4ss/Mods/mods.txt"],
+             {"FastTravel/Scripts/main.lua": ""}, ["Pal/Binaries/Win64/ue4ss/Mods/FastTravel/Scripts/main.lua",
+                                                   "Pal/Binaries/Win64/ue4ss/Mods/FastTravel/enabled.txt"]),
+            (["MelonLoader/net6/MelonLoader.dll", "Mods/.keep"], {"Cool/Cool.dll": ""}, ["Mods/Cool.dll"]),
+            (["archive/pc/content/basegame.archive", "r6/cache/x", "bin/x64/Cyberpunk2077.exe"],
+             {"Neon Jackets/NeonJackets.archive": "", "Neon Jackets/NeonJackets.xl": ""},
+             ["archive/pc/mod/NeonJackets.archive", "archive/pc/mod/NeonJackets.xl"]),
+            (["tf/gameinfo.txt", "tf/custom/readme.txt", "hl2/x"], {"hud.vpk": ""}, ["tf/custom/hud.vpk"]),
+            (["left4dead2/gameinfo.txt", "left4dead2/addons/x.vpk"], {"Tank Skin/tank.vpk": ""}, ["left4dead2/addons/tank.vpk"]),
+            (["tf/gameinfo.txt", "tf/custom/x"], {"Cool/materials/a.vmt": ""}, ["tf/custom/Cool/materials/a.vmt"]),
+            (["Mods/.keep", "StardewModdingAPI.exe"], {"pack/A/manifest.json": "", "pack/A/a.dll": "", "pack/B/manifest.json": ""},
+             ["Mods/A/manifest.json", "Mods/A/a.dll", "Mods/B/manifest.json"]),
+            (["Mods/Core/About/About.xml", "RimWorldWin64.exe"], {"Hair-1.5/About/About.xml": "", "Hair-1.5/Textures/h.png": ""},
+             ["Mods/Hair-1.5/About/About.xml", "Mods/Hair-1.5/Textures/h.png"]),
+            (["Modules/Native/SubModule.xml", "bin/x"], {"Diplomacy/SubModule.xml": "", "Diplomacy/bin/d.dll": ""},
+             ["Modules/Diplomacy/SubModule.xml", "Modules/Diplomacy/bin/d.dll"]),
+            (["content/content0/x", "bin/x64/witcher3.exe"], {"modHD/content/textures.cache": ""}, ["mods/modHD/content/textures.cache"]),
+            (["readme.txt", "game.exe"], {"readme.txt": "", "sweetfx/a.fx": ""}, ["readme.txt", "sweetfx/a.fx"]),  # no rule: as before
+        ]
+        for i, (game_files, files, expect) in enumerate(cases):
+            game, src, dest = self.tmp / f"g{i}", self.tmp / f"s{i}", self.tmp / f"d{i}"
+            for rel in game_files:
+                (game / rel).parent.mkdir(parents=True, exist_ok=True)
+                (game / rel).write_text("")
+            for rel, text in files.items():
+                (src / rel).parent.mkdir(parents=True, exist_ok=True)
+                (src / rel).write_text(text)
+            mm.arrange(src, dest, game, "Cool")
+            self.assertEqual(sorted(mm.files_of(dest)), sorted(str(Path(e)) for e in expect), (game_files, files))
+
+    def test_mods_from_before_a_layout_rule_are_moved_once(self):
+        (self.game / "Pal" / "Content" / "Paks").mkdir(parents=True)
+        mm.api_add_file(self.gid, str(self.mod_dir("hand", {"x.pak": ""})), unpack_archives=False)  # by hand: stays
+        src = self.mod_dir("site", {"Cool_P.pak": ""})
+        mm.install(self.gid, "gamebanana-1", lambda d, t: (shutil.copytree(src, d, dirs_exist_ok=True), ("Cool", []))[1],
+                   [], set(), ("gamebanana", "1"))
+        m = mm.state["games"][self.gid]["mods"]["gamebanana-1"]
+        self.assertTrue((self.game / "Cool_P.pak").exists())  # the old rule's spot (fetch here skips arrange)
+        del m["layout"]
+        mm.RELAID.discard(self.gid)
+        mm.api_state()
+        self.assertTrue((self.game / "Pal/Content/Paks/~mods/Cool_P.pak").exists())
+        self.assertFalse((self.game / "Cool_P.pak").exists())
+        self.assertTrue(m["enabled"])
+        self.assertEqual(m["layout"], mm.LAYOUT)
+        self.assertTrue((self.game / "x.pak").exists())
+
     def test_bad_fomod_path_is_refused(self):
         src = self.mod_dir("evil", {"fomod/ModuleConfig.xml": FOMOD.replace('source="core"', 'source="..\\..\\x"')})
         with self.assertRaises(mm.UserError):
@@ -197,6 +249,7 @@ class Offline(Base):
         (self.tmp / "old" / "pak01_dir.vpk").write_text("old")
         mm.api_add_file(self.gid, str(self.tmp / "old"), unpack_archives=False)
         self.assertTrue((self.game / "pak01_dir.vpk").exists())
+        del mm.state["games"][self.gid]["mods"]["file-old"]["layout"]  # from a version before layouts were versioned
         mm.RELAID.discard(self.gid)
         mm.api_state()  # moves it where Deadlock looks
         self.assertEqual((addons / "pak01_dir.vpk").read_text(), "old")

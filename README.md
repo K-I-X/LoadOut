@@ -8,7 +8,15 @@ A mod manager for the Steam games on your Windows PC.
   - GameBanana and Thunderstore install with one click, with live progress. Dependencies come along, and BepInEx is set up for Thunderstore games.
   - Nexus Mods: connect your account in Settings with your personal API key. Premium members install straight from search; free accounts click Mod Manager Download on the mod's page and Loadout installs it, like Vortex does.
   - Steam Workshop: Subscribe opens the mod in Steam, which downloads it and keeps it updated.
-- Files go where the game expects them: Bethesda games get their Data folder, FOMOD installers are run with their default options, BepInEx plugins land in BepInEx.
+- Files go where the game loads them, worked out from the game's own folder:
+  - Unreal Engine games: `.pak` mods in `Content\Paks\~mods`, UE4SS script mods in its Mods folder, turned on
+  - Deadlock: `game\citadel\addons` with free `pakNN` numbers, and `gameinfo.gi` kept pointing at it (Steam updates undo it)
+  - Source games (Team Fortress 2, Left 4 Dead 2, Garry's Mod, ...): `addons` or `custom`
+  - Cyberpunk 2077: `archive\pc\mod` and `r6\scripts`
+  - Bethesda games: the Data folder; FOMOD installers run with their default options
+  - BepInEx and MelonLoader games: their plugins and Mods folders
+  - Games with a Mods or Modules folder (Stardew Valley, RimWorld, Mount & Blade II, ...) and The Witcher 3: one folder per mod
+  - Mods installed by an older Loadout are moved to the right place once, on the next start
 - Mods from anywhere else (ModDB, CurseForge, ...) are added from the file you downloaded.
 - Every mod has its own page with pictures, downloads, version, files and description.
 - Loadout checks your mods for updates; one click updates one or all of them.

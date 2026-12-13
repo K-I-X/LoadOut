@@ -228,6 +228,103 @@ def deadlock_gameinfo(g, on=True):
         gi.write_bytes(new.encode("utf-8"))
 
 
+# ---- where each kind of game loads mods; recognised from the game's own folder, not a list of games ----
+# shortcut: a download with several alternative versions installs all of them; a chooser would pick one
+
+def files_in(root, *exts):
+    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in exts)
+
+
+def folder_name(name):
+    return re.sub(r'[<>:"/\\|?*]', "_", name).strip(" .") or "Mod"
+
+
+def unreal(src, root, dest, game_root, name):
+    """Unreal Engine 4/5: .pak mods go in <Project>/Content/Paks/~mods, UE4SS script mods in its Mods folder."""
+    proj = next((d.parent.parent for d in game_root.glob("*/Content/Paks") if d.parent.parent.name.lower() != "engine"), None)
+    if not proj:
+        return False
+    win64 = proj / "Binaries" / "Win64"
+    mods = next((d for d in (win64 / "ue4ss" / "Mods", win64 / "Mods") if d.is_dir()), win64 / "ue4ss" / "Mods")
+    units = {p.parent.parent for p in root.rglob("*")
+             if p.name.lower() in ("main.lua", "main.dll") and p.parent.name.lower() in ("scripts", "dlls")}
+    for u in units:
+        to = dest / mods.relative_to(game_root) / (u.name if u != src else folder_name(name))
+        copy_in(u, to)
+        (to / "enabled.txt").touch()  # UE4SS runs mods that have this file
+    paks = [p for p in files_in(root, ".pak", ".ucas", ".utoc", ".sig") if not any(p.is_relative_to(u) for u in units)]
+    for p in paks:
+        copy_in(p, dest / proj.relative_to(game_root) / "Content" / "Paks" / "~mods" / p.name)
+    return bool(units or paks)
+
+
+def melonloader(src, root, dest, game_root, name):
+    """Unity games with MelonLoader load .dll mods from Mods."""
+    dlls = files_in(root, ".dll") if (game_root / "MelonLoader").is_dir() else []
+    for p in dlls:
+        copy_in(p, dest / "Mods" / p.name)
+    return bool(dlls)
+
+
+def cyberpunk(src, root, dest, game_root, name):
+    """REDengine 4 (Cyberpunk 2077): .archive files in archive/pc/mod, redscript in r6/scripts."""
+    if not ((game_root / "archive" / "pc").is_dir() and (game_root / "r6").is_dir()):
+        return False
+    found = False
+    for p in files_in(root, ".archive", ".xl"):
+        copy_in(p, dest / "archive" / "pc" / "mod" / p.name)
+        found = True
+    for p in files_in(root, ".reds"):
+        copy_in(p, dest / "r6" / "scripts" / folder_name(name) / p.name)
+        found = True
+    return found
+
+
+SOURCE_DIRS = {"materials", "models", "sound", "particles", "resource", "maps", "scripts", "cfg"}
+
+
+def source(src, root, dest, game_root, name):
+    """Source engine (TF2, L4D2, Garry's Mod, ...): .vpk and loose asset folders go in the game's addons or custom."""
+    content = next((d for d in game_root.iterdir() if (d / "gameinfo.txt").is_file()), None) if game_root.is_dir() else None
+    names = {p.name.lower() for p in root.iterdir()}
+    vpks = files_in(root, ".vpk")
+    if not content or not (vpks or names & SOURCE_DIRS):
+        return False
+    to = dest / content.name / ("addons" if (content / "addons").is_dir() else "custom")
+    if vpks:
+        for p in vpks:
+            copy_in(p, to / p.name)
+    else:
+        for p in root.iterdir():
+            copy_in(p, to / folder_name(name) / p.name)
+    return True
+
+
+MOD_MARKERS = {"manifest.json", "about.xml", "submodule.xml", "modinfo.json", "modinfo.xml", "mod.json", "info.json", "descriptor.mod"}
+
+
+def mods_folder(src, root, dest, game_root, name, marked_only=False):
+    """Games that load each mod from its own folder in Mods (Stardew Valley's SMAPI, RimWorld, Darkest Dungeon, ...),
+    Modules (Mount & Blade II) or QMods, and The Witcher 3's modXxx folders in mods."""
+    game = {p.name.lower(): p.name for p in game_root.iterdir() if p.is_dir()} if game_root.is_dir() else {}
+    witcher = [d for d in src.rglob("*") if d.is_dir() and d.name.lower().startswith("mod") and (d / "content").is_dir()]
+    if witcher and "content" in game:
+        for d in witcher:
+            copy_in(d, dest / game.get("mods", "mods") / d.name)
+        return True
+    mods = next((game[n] for n in ("mods", "modules", "qmods") if n in game), None)
+    if not mods:
+        return False
+    units = {(p.parent.parent if p.parent.name.lower() == "about" else p.parent)
+             for p in src.rglob("*") if p.is_file() and p.name.lower() in MOD_MARKERS}
+    units = [u for u in units if not any(u != o and u.is_relative_to(o) for o in units)]  # a mod's own subfolders aren't mods
+    if marked_only and not units:
+        return False
+    for u in units or [root]:
+        copy_in(u, dest / mods / (u.name if u != src else folder_name(name)))
+    return True
+
+
 def arrange(src, dest, game_root, name):
     """Copy an unpacked mod from src into dest (laid out like the game folder), working out where it goes."""
     root = src
@@ -240,17 +337,24 @@ def arrange(src, dest, game_root, name):
             break
     names = {p.name.lower() for p in root.iterdir()}
     game = {p.name.lower(): p.name for p in game_root.iterdir()} if game_root.is_dir() else {}
+    # what says "already laid out like the game folder": a folder the game has, or one of its program files
+    # (a readme.txt that both happen to have doesn't)
+    landmarks = {n for n, real in game.items() if (game_root / real).is_dir() or n.endswith((".dll", ".asi", ".exe"))}
     data = game.get("data") if (game_root / game.get("data", "-")).is_dir() else None
     if (game_root / "game" / "citadel").is_dir() and deadlock_addons(root, dest, game_root):
         return
     if "fomod" in names and fomod(root, dest / data if data else dest):
         return
-    if names & game.keys():
+    if mods_folder(src, root, dest, game_root, name, marked_only=True):
+        return  # a mod that says what it is (SubModule.xml, manifest.json, ...) may still have a bin folder like the game's
+    if names & landmarks:
         to = dest  # already laid out like the game folder
     elif data and (names & DATA_DIRS or any(n.endswith(PLUGINS) for n in names)):
         to = dest / data  # Bethesda games: meshes, textures and .esp files go into Data
     elif "bepinex" in game and any(n.endswith(".dll") for n in names):
         to = dest / "BepInEx" / "plugins" / re.sub(r"[^\w.-]", "_", name)
+    elif any(rule(src, root, dest, game_root, name) for rule in (unreal, melonloader, cyberpunk, source, mods_folder)):
+        return
     else:
         # shortcut: anything unrecognised goes into the game folder itself; it shows under Installed and can be removed
         to = dest
@@ -351,7 +455,7 @@ def install(gid, key, fetch, notes, seen, origin=("file", ""), icon=""):
         raise
     version, rev = (ver + ["", ""])[:2]
     g["mods"][key] = {"name": name, "enabled": False, "files": [], "backed_up": [], "dirs": [], "source": origin[0], "id": origin[1],
-                      "version": version, "rev": rev, "installed": int(time.time()), "icon": icon if icon.startswith("https://") else ""}
+                      "version": version, "rev": rev, "installed": int(time.time()), "layout": LAYOUT, "icon": icon if icon.startswith("https://") else ""}
     save()
     try:
         enable(gid, key)
@@ -555,29 +659,43 @@ def steam_games(root):
 
 # ---------- API used by the page (every api_* function is reachable as POST /api/<name>) ----------
 
-def relayout_deadlock(gid):
-    """Mods installed before Loadout knew Deadlock's layout sit where Deadlock never looks: move them into addons."""
+LAYOUT = 2  # raise when arrange() learns where another kind of game loads mods: older installs get laid out again
+
+
+def relayout(gid):
+    """Mods installed before Loadout knew a game's layout sit where the game never looks: lay them out again, once.
+    Files added by hand stay where they were put (except Deadlock's .vpk files, which only work in addons)."""
     g = state["games"][gid]
-    if not Path(g["folder"], "game", "citadel").is_dir():
-        return
+    game_root = Path(g["folder"])
+    deadlock = (game_root / "game" / "citadel").is_dir()
     for key, m in list(g["mods"].items()):
-        src = lib(gid, key)
-        vpks = [f for f in files_of(src) if f.lower().endswith(".vpk")] if src.is_dir() else []
-        if not vpks or all([p.lower() for p in Path(f).parts[:-1]] == ["game", "citadel", "addons"] for f in vpks):
+        if m.get("layout", 0) >= LAYOUT:
             continue
-        on = m["enabled"]
-        if on:
-            disable(gid, key)
-        new = lib(gid, key + ".new")
-        rmtree_quiet(new)
-        deadlock_addons(src, new, Path(g["folder"]))
-        rmtree_quiet(src)
-        new.rename(src)
-        if on:
+        src, new = lib(gid, key), lib(gid, key + ".new")
+        files = files_of(src) if src.is_dir() else []
+        vpks = [f for f in files if f.lower().endswith(".vpk")]
+        settled = all([p.lower() for p in Path(f).parts[:-1]] == ["game", "citadel", "addons"] for f in vpks)
+        if files and (m.get("source") != "file" or (deadlock and vpks)) and not (deadlock and vpks and settled):
+            rmtree_quiet(new)
+            new.mkdir(parents=True)
             try:
-                enable(gid, key)
-            except UserError:
-                pass  # clashes with a mod that is on: it stays off and shows so under Installed
+                arrange(src, new, game_root, m["name"])
+                moved = files_of(new) != files
+            except (OSError, UserError):
+                moved = False
+            if moved:
+                on = m["enabled"]
+                if on:
+                    disable(gid, key)
+                rmtree_quiet(src)
+                new.rename(src)
+                if on:
+                    try:
+                        enable(gid, key)
+                    except UserError:
+                        pass  # clashes with a mod that is on: it stays off and shows so under Installed
+            rmtree_quiet(new)
+        m["layout"] = LAYOUT
         save()
 
 
@@ -586,7 +704,7 @@ RELAID = set()
 
 def api_state():
     for gid in set(state["games"]) - RELAID:  # once per game per start
-        relayout_deadlock(gid)
+        relayout(gid)
         RELAID.add(gid)
     return {**state, "nexus_key": bool(state.get("nexus_key"))}  # the page never needs the key itself
 
@@ -932,7 +1050,7 @@ def api_update(game, key, job=""):
     rmtree_quiet(lib(game, key))
     new_dir.rename(lib(game, key))
     version, rev = (ver + ["", ""])[:2]
-    m.update(name=name, version=version, rev=rev, installed=int(time.time()))
+    m.update(name=name, version=version, rev=rev, installed=int(time.time()), layout=LAYOUT)
     save()
     notes = []
     if was_on:
