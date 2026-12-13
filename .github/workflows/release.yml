@@ -61,15 +61,18 @@ jobs:
 
           - Your Steam games as a library: pick one and Loadout finds it on the mod sites
           - Play with mods or without: a clean run takes every mod out, and Play with mods puts them back
-          - Install buttons for every site: Nexus Mods (connect your account in Settings), GitHub releases and Steam Workshop too
-          - One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub
-          - One-click install from GameBanana, Thunderstore and GitHub, dependencies and BepInEx included
+          - One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub, with an install button on every result
+            - GameBanana, Thunderstore and GitHub install with one click, dependencies and BepInEx included
+            - Nexus Mods: connect your account in Settings. Premium installs straight from search; free accounts click Mod Manager Download on the mod's page
+            - Steam Workshop: Subscribe opens the mod in Steam, which installs it and keeps it updated
+          - Files go where the game expects them: Bethesda Data folders, FOMOD installers, BepInEx plugins
           - Every game file a mod overwrites is backed up and put back when you turn the mod off
 
           Download **Loadout.exe** below and double-click it. It's its own app, no Python needed. The first start takes a few seconds while it unpacks. The exe isn't signed, so Windows SmartScreen may warn: choose More info, then Run anyway.
           NOTES
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/Loadout.exe --clobber
+            gh release edit "$TAG" --notes-file notes.md
           else
             gh release create "$TAG" dist/Loadout.exe --title "Loadout ${TAG#v}" --notes-file notes.md --target "$GITHUB_SHA"
           fi
