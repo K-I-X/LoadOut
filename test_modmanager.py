@@ -1,0 +1,190 @@
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+os.environ["MODMANAGER_HOME"] = tempfile.mkdtemp()
+import modmanager as mm  # noqa: E402  (must load after MODMANAGER_HOME is set)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.game = self.tmp / "game"
+        self.game.mkdir()
+        (self.game / "orig.dll").write_text("original")
+        (self.game / "orig.dll").chmod(0o444)  # game installs often ship read-only files
+        self.gid = mm.api_add_game("Test Game", str(self.game), "1")["id"]
+
+    def tearDown(self):
+        if self.gid in mm.state["games"]:
+            mm.api_remove_game(self.gid)
+
+    def mod_dir(self, name, files):
+        d = self.tmp / name
+        for rel, text in files.items():
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_text(text)
+        return d
+
+
+class Offline(Base):
+    def test_add_toggle_delete_restores_game(self):
+        mod = self.mod_dir("Trainer", {"orig.dll": "patched", "scripts/t.asi": "asi"})
+        mm.api_add_file(self.gid, f'"{mod}"')  # pasted "Copy as path" keeps quotes
+        orig = self.game / "orig.dll"
+        self.assertEqual(orig.read_text(), "patched")
+        for _ in range(2):  # off and on twice: leftovers from the first round must not break the second
+            mm.api_toggle(self.gid, "file-Trainer")
+            self.assertEqual(orig.read_text(), "original")
+            self.assertFalse((self.game / "scripts").exists())
+            mm.api_toggle(self.gid, "file-Trainer")
+            self.assertEqual(orig.read_text(), "patched")
+        mm.api_delete(self.gid, "file-Trainer")
+        self.assertEqual(sorted(p.name for p in self.game.iterdir()), ["orig.dll"])
+        self.assertEqual(orig.read_text(), "original")
+
+    def test_conflict_is_case_insensitive_and_leaves_mod_off(self):
+        mm.api_add_file(self.gid, str(self.mod_dir("a", {"Scripts/x.asi": "a"})))
+        notes = mm.api_add_file(self.gid, str(self.mod_dir("b", {"scripts/X.asi": "b"})))["notes"]
+        self.assertIn("is off", notes[0])
+        self.assertFalse(mm.state["games"][self.gid]["mods"]["file-b"]["enabled"])
+        self.assertEqual((self.game / "Scripts" / "x.asi").read_text(), "a")
+
+    def test_zip_unpacks_into_subfolder_and_bad_subfolder_is_refused(self):
+        z = self.tmp / "pack.zip"
+        with zipfile.ZipFile(z, "w") as f:
+            f.writestr("a.jar", "jar")
+        mm.api_add_file(self.gid, str(z), subfolder="mods")
+        self.assertTrue((self.game / "mods" / "a.jar").exists())
+        with self.assertRaises(mm.UserError):
+            mm.api_add_file(self.gid, str(z), subfolder="..\\..")
+        with self.assertRaises(mm.UserError):
+            mm.api_add_file(self.gid, str(z), subfolder="\\Windows")
+
+    def test_remove_game_restores_originals(self):
+        mm.api_add_file(self.gid, str(self.mod_dir("m", {"orig.dll": "patched"})))
+        mm.api_remove_game(self.gid)
+        self.assertEqual((self.game / "orig.dll").read_text(), "original")
+
+    def test_thunderstore_layout_and_dependencies(self):
+        packages = {  # zip layouts seen on Thunderstore
+            "BepInEx/BepInExPack": {"BepInExPack/winhttp.dll": "", "BepInExPack/BepInEx/core/BepInEx.dll": "", "icon.png": ""},
+            "a/Ready": {"BepInEx/plugins/Ready.dll": "", "manifest.json": ""},
+            "b/Loose": {"Loose.dll": "", "config/Loose.cfg": "", "plugins/Extra.dll": ""},
+        }
+        deps = {"a/Ready": ["BepInEx-BepInExPack-5.4.2100", "b-Loose-1.0.0"]}
+        real_get, real_download = mm.get, mm.download
+
+        def fake_get(url, **_):
+            pid = "/".join(url.rstrip("/").split("/")[-2:])
+            return {"latest": {"name": pid.split("/")[1], "download_url": pid, "dependencies": deps.get(pid, [])}}
+
+        def fake_download(pid, dest):
+            with zipfile.ZipFile(dest, "w") as z:
+                for name, text in packages[pid].items():
+                    z.writestr(name, text)
+
+        mm.get, mm.download = fake_get, fake_download
+        try:
+            notes = mm.api_install(self.gid, "thunderstore", "a/Ready")["notes"]
+        finally:
+            mm.get, mm.download = real_get, real_download
+        self.assertEqual(notes, [])
+        for f in ["winhttp.dll", "BepInEx/core/BepInEx.dll", "BepInEx/plugins/Ready.dll",
+                  "BepInEx/plugins/b-Loose/Loose.dll", "BepInEx/plugins/b-Loose/Extra.dll", "BepInEx/config/Loose.cfg"]:
+            self.assertTrue((self.game / f).exists(), f)
+        self.assertEqual(len(mm.state["games"][self.gid]["mods"]), 3)
+
+    def test_steam_library_detection(self):
+        root, other = self.tmp / "Steam", self.tmp / "D" / "SteamLibrary"
+        apps = [(root, "620", "Portal 2", "Portal 2"), (other, "892970", "Valheim", "Valheim"),
+                (root, "228980", "Steamworks Common Redistributables", "Steamworks Shared"),  # not a game
+                (other, "70", "Half-Life", "Half-Life")]  # manifest left behind, folder gone: not installed
+        for lib, appid, name, folder in apps:
+            (lib / "steamapps").mkdir(parents=True, exist_ok=True)
+            (lib / "steamapps" / f"appmanifest_{appid}.acf").write_text(
+                f'"AppState"\n{{\n\t"appid"\t\t"{appid}"\n\t"name"\t\t"{name}"\n\t"installdir"\t\t"{folder}"\n}}\n')
+            if appid != "70":
+                (lib / "steamapps" / "common" / folder).mkdir(parents=True)
+        (root / "steamapps" / "libraryfolders.vdf").write_text(
+            f'"libraryfolders"\n{{\n\t"0"\n\t{{\n\t\t"path"\t\t"{root}"\n\t}}\n\t"1"\n\t{{\n\t\t"path"\t\t"{other}"\n\t}}\n}}\n')
+        games = mm.steam_games(root)
+        self.assertEqual([(g["id"], g["name"]) for g in games], [("620", "Portal 2"), ("892970", "Valheim")])
+        self.assertEqual(games[1]["folder"], str(other / "steamapps" / "common" / "Valheim"))
+        self.assertEqual(mm.vdf_values('"path"\t\t"D:\\\\SteamLibrary"', "path"), ["D:\\SteamLibrary"])
+        with self.assertRaises(mm.UserError):
+            mm.api_add_game("Not on Steam", str(self.game), "")
+
+    def test_steam_page_parsing(self):
+        page = ('<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=42" class="x"><img src="https://img/a?b=1&amp;c=2" '
+                'alt="Road &amp; Rail" loading="lazy"/></a>' * 2).encode()  # Steam repeats each item; keep one
+        real = mm.open_url
+        mm.open_url = lambda url, data=None: __import__("io").BytesIO(page)
+        try:
+            hits = mm.steam_search({"steam": "255710"}, "road")
+        finally:
+            mm.open_url = real
+        self.assertEqual(hits, [{"id": "42", "name": "Road & Rail", "desc": "", "icon": "https://img/a?b=1&c=2",
+                                 "url": "https://steamcommunity.com/sharedfiles/filedetails/?id=42"}])
+
+
+class Server(unittest.TestCase):
+    def test_token_required(self):
+        srv = mm.ThreadingHTTPServer(("127.0.0.1", 0), mm.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+
+        def call(path, headers=None, data=None):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=headers or {})) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, b""
+
+        self.assertEqual(call("/")[0], 403)
+        self.assertEqual(call(f"/?t={mm.TOKEN}")[0], 200)
+        self.assertEqual(call("/api/state", data=b"{}")[0], 403)
+        self.assertEqual(call("/api/state", {"X-Token": "wrong"}, b"{}")[0], 403)
+        code, body = call("/api/state", {"X-Token": mm.TOKEN}, b"{}")
+        self.assertEqual((code, list(json.loads(body))), (200, ["games"]))
+        srv.shutdown()
+
+
+@unittest.skipUnless(os.environ.get("MODMANAGER_LIVE"), "set MODMANAGER_LIVE=1 to test against the real mod sites")
+class Live(Base):
+    def test_thunderstore(self):
+        mm.state["games"][self.gid]["thunderstore"] = "lethal-company"
+        hit = next(r for r in mm.api_search(self.gid, "MoreCompany")["results"] if r["id"] == "notnotnotswipez/MoreCompany")
+        self.assertEqual(mm.api_install(self.gid, "thunderstore", hit["id"])["notes"], [])
+        self.assertTrue((self.game / "BepInEx/plugins/MoreCompany.dll").exists())
+        self.assertTrue((self.game / "winhttp.dll").exists())  # BepInEx itself, pulled in as a dependency
+
+    def test_gamebanana(self):
+        found = mm.api_find_game("Friday Night Funkin")
+        mm.state["games"][self.gid]["gamebanana"] = found["gamebanana"][0]["id"]
+        self.assertTrue(mm.api_search(self.gid, "skin")["results"])
+        # downloads come from numbered mirrors (filecacheNN.gamebanana.com), so this stops at the file record
+        f = mm.get(f"{mm.GB}/Mod/349736", _csvProperties="_sName,_aFiles")["_aFiles"][0]
+        self.assertTrue(f["_sDownloadUrl"].startswith("https://") and f["_sFile"].endswith(".zip"))
+
+    def test_search_only_sources(self):
+        g = mm.state["games"][self.gid]
+        g.update(name="Skyrim", nexus="skyrimspecialedition", steam="255710")
+        r = mm.api_search(self.gid, "dragon")
+        self.assertEqual(r["notes"], [])
+        got = {x["source"] for x in r["results"]}
+        self.assertEqual(got, {"nexus", "steam", "github"}, got)
+        nx = next(x for x in r["results"] if x["source"] == "nexus")
+        self.assertTrue(nx["url"].startswith("https://www.nexusmods.com/skyrimspecialedition/mods/"))
+        with self.assertRaises(mm.UserError):
+            mm.api_add_game("x", str(self.game), "1", nexus="../evil")
+
+
+if __name__ == "__main__":
+    unittest.main()
