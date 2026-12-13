@@ -15,6 +15,7 @@ A mod manager for the Steam games on your Windows PC.
   - Cyberpunk 2077: `archive\pc\mod` and `r6\scripts`
   - Bethesda games: the Data folder; FOMOD installers run with their default options
   - BepInEx and MelonLoader games: their plugins and Mods folders
+  - EA Sports FC / FIFA: `.fifamod`, `.fbmod` and Live Editor scripts are gathered in the game's `Loadout FC mods` folder to add in FIFA Mod Manager, which is what runs them
   - Games with a Mods or Modules folder (Stardew Valley, RimWorld, Mount & Blade II, ...) and The Witcher 3: one folder per mod
   - Mods installed by an older Loadout are moved to the right place once, on the next start
 - Mods from anywhere else (ModDB, CurseForge, ...) are added from the file you downloaded.

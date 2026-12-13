@@ -196,6 +196,8 @@ class Offline(Base):
             (["Modules/Native/SubModule.xml", "bin/x"], {"Diplomacy/SubModule.xml": "", "Diplomacy/bin/d.dll": ""},
              ["Modules/Diplomacy/SubModule.xml", "Modules/Diplomacy/bin/d.dll"]),
             (["content/content0/x", "bin/x64/witcher3.exe"], {"modHD/content/textures.cache": ""}, ["mods/modHD/content/textures.cache"]),
+            (["FC27.exe", "Data/Win32/x", "Data/x.txt"], {"TCO v4/TCO.fifamod": "", "TCO v4/readme.txt": "", "TCO v4/le/career.lua": ""},
+             ["Loadout FC mods/TCO.fifamod", "Loadout FC mods/career.lua"]),
             (["readme.txt", "game.exe"], {"readme.txt": "", "sweetfx/a.fx": ""}, ["readme.txt", "sweetfx/a.fx"]),  # no rule: as before
         ]
         for i, (game_files, files, expect) in enumerate(cases):
@@ -284,6 +286,12 @@ class Offline(Base):
         mm.api_remove_game(self.gid)
         self.assertEqual(gi.read_bytes().decode(), original)
         self.assertFalse(any(addons.iterdir()))
+
+    def test_fc_mods_are_gathered_for_fifa_mod_manager(self):
+        (self.game / "FC27.exe").write_text("")
+        r = mm.api_add_file(self.gid, str(self.mod_dir("tco", {"TCO.fifamod": "m"})))
+        self.assertEqual((self.game / mm.FC_DIR / "TCO.fifamod").read_text(), "m")
+        self.assertIn(mm.FC_NOTE, r["notes"])
 
     def test_github_is_not_a_source(self):
         with self.assertRaises(mm.UserError):

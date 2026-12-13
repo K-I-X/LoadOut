@@ -239,6 +239,21 @@ def folder_name(name):
     return re.sub(r'[<>:"/\\|?*]', "_", name).strip(" .") or "Mod"
 
 
+FC_DIR = "Loadout FC mods"
+FC_NOTE = (f"FC loads mods through FIFA Mod Manager, not from its game folder. Open FIFA Mod Manager, add the files "
+           f"from the game's \"{FC_DIR}\" folder (Installed tab > Open FC mods folder), and start the game from there.")
+
+
+def fifa_mods(src, root, dest, game_root, name):
+    """EA Sports FC / FIFA (Frostbite) run .fifamod/.fbmod files only through FIFA Mod Manager, and Live Editor's
+    .lua scripts through Live Editor: gather them in one folder to add there."""
+    exe = game_root.is_dir() and any(re.fullmatch(r"(fc|fifa)\s?\d+\.exe", p.name, re.I) for p in game_root.iterdir())
+    files = files_in(root, ".fifamod", ".fbmod", ".lua") if exe else []
+    for p in files:
+        copy_in(p, dest / FC_DIR / p.name)
+    return bool(files)
+
+
 def unreal(src, root, dest, game_root, name):
     """Unreal Engine 4/5: .pak mods go in <Project>/Content/Paks/~mods, UE4SS script mods in its Mods folder."""
     proj = next((d.parent.parent for d in game_root.glob("*/Content/Paks") if d.parent.parent.name.lower() != "engine"), None)
@@ -341,7 +356,8 @@ def arrange(src, dest, game_root, name):
     # (a readme.txt that both happen to have doesn't)
     landmarks = {n for n, real in game.items() if (game_root / real).is_dir() or n.endswith((".dll", ".asi", ".exe"))}
     data = game.get("data") if (game_root / game.get("data", "-")).is_dir() else None
-    if (game_root / "game" / "citadel").is_dir() and deadlock_addons(root, dest, game_root):
+    if (game_root / "game" / "citadel").is_dir() and deadlock_addons(root, dest, game_root) \
+            or fifa_mods(src, root, dest, game_root, name):
         return
     if "fomod" in names and fomod(root, dest / data if data else dest):
         return
@@ -462,6 +478,8 @@ def install(gid, key, fetch, notes, seen, origin=("file", ""), icon=""):
         save()
     except UserError as e:
         notes.append(f"{name} was downloaded but is off. {e}")
+    if (dest / FC_DIR).is_dir():
+        notes.append(FC_NOTE)
     for source, pid in deps:
         try:
             install(gid, f"{source}-{pid}", lambda d, t, s=source, p=pid: FETCH[s](g, p, d, t), notes, seen, (source, pid))
@@ -659,7 +677,7 @@ def steam_games(root):
 
 # ---------- API used by the page (every api_* function is reachable as POST /api/<name>) ----------
 
-LAYOUT = 2  # raise when arrange() learns where another kind of game loads mods: older installs get laid out again
+LAYOUT = 3  # raise when arrange() learns where another kind of game loads mods: older installs get laid out again
 
 
 def relayout(gid):
@@ -830,8 +848,10 @@ def api_set_sites(game, gamebanana="", thunderstore="", nexus=""):
     return {}
 
 
-def api_open_folder(game):
-    os.startfile(state["games"][game]["folder"])
+def api_open_folder(game, fc_mods=False):
+    folder = Path(state["games"][game]["folder"], FC_DIR if fc_mods else "")
+    folder.mkdir(exist_ok=True)
+    os.startfile(folder)
     return {}
 
 
@@ -1437,6 +1457,9 @@ main { min-width:0; background:radial-gradient(1400px 560px at 20% 0, rgba(var(-
 .row-icon.letter { display:grid; place-items:center; color:var(--muted); }
 .row-name-btn { padding:0; border:0; background:none; text-align:left; cursor:pointer; }
 .row-name-btn:hover { text-decoration:underline; text-underline-offset:2px; }
+.notice { display:flex; align-items:center; gap:12px; margin-bottom:16px; padding:12px 12px 12px 16px; background:rgba(240,164,58,.08); border:1px solid rgba(240,164,58,.3); border-radius:12px; color:var(--text2); }
+.notice > .i { color:var(--accent); }
+.notice p { flex:1; margin:0; }
 .btn.update { color:var(--accent); border-color:rgba(240,164,58,.35); }
 .tab .dot { margin-left:2px; }
 .filters { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
@@ -2172,7 +2195,10 @@ function renderInstalled() {
     row.hidden = !row.dataset.name.includes(instFilter.trim().toLowerCase());
     return row;
   });
-  installedBox.replaceChildren(el("div", { className: "toolbar" }, find, el("span", { className: "spacer" }), ...(nUpd ? [all] : []), check, flip), el("div", { className: "list" }, ...rows));
+  const fc = hasFcMods(g) && el("div", { className: "notice" }, icon("folder"),
+    el("p", { textContent: "FC runs these mods through FIFA Mod Manager. Add the files from the FC mods folder there, then start the game from FIFA Mod Manager." }),
+    el("button", { className: "btn sm", textContent: "Open FC mods folder", onclick: () => api("open_folder", { game: cur, fc_mods: true }).catch(e => toast(e.message, true)) }));
+  installedBox.replaceChildren(...[fc].filter(Boolean), el("div", { className: "toolbar" }, find, el("span", { className: "spacer" }), ...(nUpd ? [all] : []), check, flip), el("div", { className: "list" }, ...rows));
 }
 
 function fileForm() {
@@ -2192,6 +2218,7 @@ function fileForm() {
     el("label", { className: "check" }, unpack, "Unpack .zip, .rar and .7z files"), el("div", {}, add));
 }
 
+const hasFcMods = g => Object.values(g.mods).some(m => (m.files || []).some(f => f.startsWith("Loadout FC mods")));
 function modState(g) {
   const mods = Object.values(g.mods);
   return { total: mods.length, on: mods.filter(m => m.enabled).length, paused: (g.paused || []).filter(k => k in g.mods).length };
@@ -2236,6 +2263,7 @@ function gameMenu(anchor, id) {
   const m = el("div", { className: "menu", role: "menu", ariaLabel: g.name },
     item("sites", "Change mod sites", () => openAdd(g.steam, id)),
     item("folder", "Open game folder", () => api("open_folder", { game: id }).catch(e => toast(e.message, true))),
+    hasFcMods(g) && item("folder", "Open FC mods folder", () => api("open_folder", { game: id, fc_mods: true }).catch(e => toast(e.message, true))),
     item("trash", "Remove from Loadout", () => removeGame(id), true));
   document.body.append(m);
   const r = anchor.getBoundingClientRect();
