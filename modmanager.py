@@ -1,7 +1,7 @@
 """Loadout for Steam games on Windows.
 
 Pick one of your installed Steam games, search GameBanana, Thunderstore, Nexus Mods,
-Steam Workshop and GitHub, and install mods with one click where the site allows it
+and Steam Workshop, and install mods with one click where the site allows it
 (dependencies included). Anything else is added from the file you downloaded. Every file a mod overwrites is backed up and
 put back when you turn the mod off.
 
@@ -26,8 +26,10 @@ import webbrowser
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import datetime
 from difflib import SequenceMatcher
 from functools import cache
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 
@@ -79,10 +81,20 @@ def gql(query, **variables):
     return d["data"]
 
 
+JOB = threading.local()  # which install the current request thread is downloading for
+PROGRESS = {}            # job id -> {"done": bytes, "total": bytes}, read by the page while it waits
+
+
 def download(url, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    job = getattr(JOB, "id", None)
     with open_url(url) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f)
+        total, done = int(r.headers.get("Content-Length") or 0), 0
+        while chunk := r.read(1 << 16):
+            f.write(chunk)
+            done += len(chunk)
+            if job:
+                PROGRESS[job] = {"done": done, "total": total}
 
 
 # ---------- files (Windows refuses to delete read-only files, and game folders are full of them) ----------
@@ -266,9 +278,10 @@ def disable(gid, key):
     m.update(enabled=False, files=[], backed_up=[], dirs=[])
 
 
-def install(gid, key, fetch, notes, seen):
+def install(gid, key, fetch, notes, seen, origin=("file", ""), icon=""):
     """fetch(dest, tmp) fills the library folder `dest` laid out like the game folder and
-    returns (name, [(source, id), ...dependencies])."""
+    returns (name, [(source, id), ...dependencies]) plus, if the site has them, (version, rev):
+    rev is what update checks compare."""
     key = re.sub(r"[^\w.-]", "_", key).rstrip(". ")
     g = state["games"][gid]
     if key in g["mods"] or key in seen:
@@ -279,11 +292,13 @@ def install(gid, key, fetch, notes, seen):
     dest.mkdir(parents=True)
     try:
         with tempfile.TemporaryDirectory(dir=HOME) as tmp:
-            name, deps = fetch(dest, Path(tmp))
+            name, deps, *ver = fetch(dest, Path(tmp))
     except BaseException:
         rmtree_quiet(dest)
         raise
-    g["mods"][key] = {"name": name, "enabled": False, "files": [], "backed_up": [], "dirs": []}
+    version, rev = (ver + ["", ""])[:2]
+    g["mods"][key] = {"name": name, "enabled": False, "files": [], "backed_up": [], "dirs": [], "source": origin[0], "id": origin[1],
+                      "version": version, "rev": rev, "installed": int(time.time()), "icon": icon if icon.startswith("https://") else ""}
     save()
     try:
         enable(gid, key)
@@ -292,14 +307,14 @@ def install(gid, key, fetch, notes, seen):
         notes.append(f"{name} was downloaded but is off. {e}")
     for source, pid in deps:
         try:
-            install(gid, f"{source}-{pid}", lambda d, t, s=source, p=pid: FETCH[s](g, p, d, t), notes, seen)
+            install(gid, f"{source}-{pid}", lambda d, t, s=source, p=pid: FETCH[s](g, p, d, t), notes, seen, (source, pid))
         except Exception as e:
             notes.append(f"Couldn't install the dependency {pid}: {e}")
 
 
 # ---------- sources ----------
 
-NAMES = {"gamebanana": "GameBanana", "thunderstore": "Thunderstore", "nexus": "Nexus Mods", "steam": "Steam Workshop", "github": "GitHub"}
+NAMES = {"gamebanana": "GameBanana", "thunderstore": "Thunderstore", "nexus": "Nexus Mods", "steam": "Steam Workshop"}
 
 
 def clean_name(name):
@@ -325,7 +340,7 @@ def gb_search(g, text, page, sort):
 
 
 def gb_fetch(g, pid, dest, tmp):
-    d = get(f"{GB}/Mod/{int(pid)}", _csvProperties="_sName,_aFiles")
+    d = get(f"{GB}/Mod/{int(pid)}", _csvProperties="_sName,_aFiles,_sVersion")
     if not d.get("_aFiles"):
         raise UserError("This mod has no direct download. Open its page and download it there.")
     # shortcut: takes the newest file; mods offering several variants need a file picker
@@ -333,7 +348,7 @@ def gb_fetch(g, pid, dest, tmp):
     path = tmp / Path(f["_sFile"]).name
     download(f["_sDownloadUrl"], path)
     place(path, dest)
-    return d["_sName"], []
+    return d["_sName"], [], d.get("_sVersion") or f["_sFile"], str(f.get("_idRow", f["_tsDateAdded"]))
 
 
 def ts_search(g, text, page, sort):
@@ -372,7 +387,7 @@ def ts_fetch(g, pid, dest, tmp):
             shutil.copy2(p, to)
     # shortcut: dependencies install at their latest version, not the exact one pinned
     deps = [("thunderstore", "/".join(d.split("-")[:2])) for d in v["dependencies"]]
-    return v["name"].replace("_", " "), deps
+    return v["name"].replace("_", " "), deps, v["version_number"], v["version_number"]
 
 
 def install_file(path, dest, tmp, g, name):
@@ -382,26 +397,6 @@ def install_file(path, dest, tmp, g, name):
         (tmp / "x").mkdir()
         shutil.copy2(path, tmp / "x" / path.name)
     arrange(tmp / "x", dest, Path(g["folder"]), name)
-
-
-def gh_fetch(g, pid, dest, tmp):
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", pid):
-        raise UserError("Invalid GitHub project.")
-    try:
-        rel = get(f"https://api.github.com/repos/{pid}/releases/latest")
-    except urllib.error.HTTPError as e:
-        if e.code in (403, 429):  # GitHub allows 60 anonymous API calls an hour
-            raise UserError("GitHub is limiting downloads right now. Try again in an hour.") from e
-        if e.code != 404:
-            raise
-        raise UserError(f"{pid} has no release to download. Open its page for how to install it.") from e
-    usable = [a for a in rel["assets"] if a["name"].lower().endswith(ARCHIVES + (".dll", ".asi", ".pak", ".esp", ".esm"))]
-    if not usable:
-        raise UserError(f"{pid}'s latest release has no mod file. Open its page for how to install it.")
-    a = max(usable, key=lambda a: (a["name"].lower().endswith(ARCHIVES), a["download_count"]))
-    download(a["browser_download_url"], tmp / a["name"])
-    install_file(tmp / a["name"], dest, tmp, g, pid.split("/")[1])
-    return pid.split("/")[1], []
 
 
 def nx_api(path, **params):
@@ -426,14 +421,14 @@ def nx_fetch(g, mod, dest, tmp, link=None):
             raise UserError("This mod has no files to download.")
         file_id, extra = max(files, key=lambda f: (f.get("is_primary", False), f["uploaded_timestamp"]))["file_id"], {}
     links = nx_api(f"{base}/files/{int(file_id)}/download_link.json", **extra)
-    name = nx_api(f"{base}.json")["name"]
+    info = nx_api(f"{base}.json")
     path = tmp / Path(urllib.parse.urlparse(links[0]["URI"]).path).name
     download(links[0]["URI"], path)
-    install_file(path, dest, tmp, g, name)
-    return name, []
+    install_file(path, dest, tmp, g, info["name"])
+    return info["name"], [], info.get("version", ""), str(file_id)
 
 
-FETCH = {"gamebanana": gb_fetch, "thunderstore": ts_fetch, "github": gh_fetch, "nexus": nx_fetch}
+FETCH = {"gamebanana": gb_fetch, "thunderstore": ts_fetch, "nexus": nx_fetch}
 
 
 def nx_search(g, text, page, sort):
@@ -462,14 +457,6 @@ def steam_search(g, text, page, sort):
                            "url": f"https://steamcommunity.com/sharedfiles/filedetails/?id={i}"})
     total = re.search(r"of ([\d,]+) entries", page_html)
     return list(out.values()), len(out) >= 30, int(total[1].replace(",", "")) if total else None
-
-
-def gh_search(g, text, page, sort):
-    d = get("https://api.github.com/search/repositories", q=f"{clean_name(g['name'])} mod {text}".strip(), per_page=30, page=page,
-            **({"sort": "updated"} if sort in ("newest", "updated") else {}))
-    return [{"id": r["full_name"], "name": r["full_name"], "desc": r["description"] or "", "author": r["owner"]["login"],
-             "likes": r["stargazers_count"], "icon": r["owner"]["avatar_url"], "url": r["html_url"]}
-            for r in d["items"]], page * 30 < min(d["total_count"], 1000), d["total_count"]  # GitHub serves the first 1000
 
 
 @cache
@@ -563,7 +550,7 @@ def api_nxm(link):
     if key in g["mods"]:  # a newer file of a mod you have: replace it
         api_delete(gid, key)
     link = {"file": m[2], "key": qs["key"], "expires": qs.get("expires", "")}
-    install(gid, key, lambda d, t: nx_fetch(g, m[1], d, t, link), notes, set())
+    install(gid, key, lambda d, t: nx_fetch(g, m[1], d, t, link), notes, set(), ("nexus", m[1]))
     return {"game": gid, "name": g["mods"][key]["name"], "notes": notes}
 
 
@@ -664,8 +651,7 @@ def api_search(game, text="", page=1, sort="popular", sources=None):
     todo = [(s, fn) for s, fn, on in (("gamebanana", gb_search, g["gamebanana"]),
                                       ("thunderstore", ts_search, g["thunderstore"]),
                                       ("nexus", nx_search, g.get("nexus")),  # .get: games added before these existed
-                                      ("steam", steam_search, g.get("steam")),
-                                      ("github", gh_search, True)) if on and (sources is None or s in sources)]
+                                      ("steam", steam_search, g.get("steam"))) if on and (sources is None or s in sources)]
 
     def run(src):
         s, fn = src
@@ -673,7 +659,7 @@ def api_search(game, text="", page=1, sort="popular", sources=None):
             rs, more, total = fn(g, text, page, sort)
             return s, [dict(r, source=s) for r in rs], more, total, None
         except urllib.error.HTTPError as e:
-            busy = e.code in (403, 429)  # rate limits: GitHub and Steam allow only so many searches a minute
+            busy = e.code in (403, 429)  # rate limits: Steam allows only so many searches a minute
             return s, [], False, None, f"{NAMES[s]} is busy, try again in a minute." if busy else f"{NAMES[s]} search failed: {e}"
         except Exception as e:
             return s, [], False, None, f"{NAMES[s]} search failed: {e}"
@@ -686,9 +672,189 @@ def api_search(game, text="", page=1, sort="popular", sources=None):
             "more": {s: more for s, _, more, *_ in res}, "totals": {s: t for s, _, _, t, _ in res if t is not None}}
 
 
-def api_install(game, source, id):
+def api_install(game, source, id, icon="", job=""):
     g, notes = state["games"][game], []
-    install(game, f"{source}-{id}", lambda d, t: FETCH[source](g, id, d, t), notes, set())
+    if source not in FETCH:
+        raise UserError("Loadout can't install mods from there.")
+    JOB.id = job
+    try:
+        install(game, f"{source}-{id}", lambda d, t: FETCH[source](g, id, d, t), notes, set(), (source, id), icon)
+    finally:
+        JOB.id = None
+        PROGRESS.pop(job, None)
+    return {"notes": notes}
+
+
+class _Text(HTMLParser):
+    BREAKS = {"br", "p", "div", "li", "h1", "h2", "h3", "h4", "tr", "ul", "ol", "blockquote"}
+
+    def __init__(self):
+        super().__init__()
+        self.out, self.images, self.skip = [], [], 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("script", "style"):
+            self.skip += 1
+        elif tag == "img" and (a.get("src") or "").startswith("https://"):
+            self.images.append(a["src"])
+        elif tag == "li":
+            self.out.append("\n• ")
+        elif tag in self.BREAKS:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.skip -= 1
+        elif tag in self.BREAKS:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(data)
+
+
+def to_text(markup):
+    """Mod pages are HTML, BBCode or Markdown from strangers: the app shows them as plain text, never as markup.
+    Returns (text, image urls)."""
+    images = re.findall(r"\[img\](https://[^\[\s]+)\[/img\]", markup, re.I) + re.findall(r"!\[[^\]]*\]\((https://[^)\s]+)", markup)
+    markup = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markup)               # markdown images
+    markup = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", markup)            # markdown links -> their text
+    markup = re.sub(r"\[/?[a-z*]+(=[^\]]*)?\]", "", markup, flags=re.I)  # BBCode tags
+    markup = re.sub(r"^#{1,6}\s*|^```.*$|\*\*|__", "", markup, flags=re.M)
+    p = _Text()
+    p.feed(markup)
+    text = re.sub(r"\n[ \t]+", "\n", "".join(p.out))
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), images + p.images
+
+
+def api_details(game, source, id):
+    """Everything for the mod page inside the app."""
+    g = state["games"][game]
+    out = {"images": [], "text": "", "facts": {}}
+    if source == "gamebanana":
+        d = get(f"{GB}/Mod/{int(id)}", _csvProperties="_sName,_aPreviewMedia,_sText,_aSubmitter,_nLikeCount,_nViewCount,"
+                                                       "_nDownloadCount,_tsDateUpdated,_tsDateAdded,_sVersion,_aFiles,_sProfileUrl")
+        text, imgs = to_text(d.get("_sText") or "")
+        out.update(name=d["_sName"], author=d.get("_aSubmitter", {}).get("_sName", ""), url=d["_sProfileUrl"], text=text,
+                   images=[f"{i['_sBaseUrl']}/{i['_sFile']}" for i in d.get("_aPreviewMedia", {}).get("_aImages", [])] + imgs,
+                   downloads=d.get("_nDownloadCount"), likes=d.get("_nLikeCount"), views=d.get("_nViewCount"),
+                   updated=d.get("_tsDateUpdated") or d.get("_tsDateAdded"), version=d.get("_sVersion") or "",
+                   files=[{"name": f["_sFile"], "size": f.get("_nFilesize"), "downloads": f.get("_nDownloadCount")} for f in d.get("_aFiles") or []])
+    elif source == "thunderstore":
+        ns, name = id.split("/")
+        pk = get(f"{TS}/api/experimental/package/{q(ns)}/{q(name)}/")
+        v = pk["latest"]
+        text, imgs = to_text(get(f"{TS}/api/experimental/package/{q(ns)}/{q(name)}/{q(v['version_number'])}/readme/")["markdown"])
+        out.update(name=name.replace("_", " "), author=ns, url=pk["package_url"], text=text, images=[v["icon"]] + imgs,
+                   downloads=pk["total_downloads"] if pk["total_downloads"] >= 0 else None, likes=pk["rating_score"], version=v["version_number"],
+                   updated=int(datetime.fromisoformat(pk["date_updated"].replace("Z", "+00:00")).timestamp()),
+                   requires=[d.rsplit("-", 1)[0].replace("-", " / ", 1) for d in v["dependencies"]])
+    elif source == "nexus":
+        n = gql("query($i: [CompositeDomainWithIdInput!]!) { legacyModsByDomain(ids: $i) { nodes { name version updatedAt "
+                "description summary pictureUrl downloads endorsements uploader { name } } } }",
+                i=[{"gameDomain": g["nexus"], "modId": int(id)}])["legacyModsByDomain"]["nodes"][0]
+        text, imgs = to_text(n.get("description") or n.get("summary") or "")
+        out.update(name=n["name"], author=(n.get("uploader") or {}).get("name", ""), url=f"https://www.nexusmods.com/{g['nexus']}/mods/{int(id)}",
+                   text=text, images=[n["pictureUrl"]] * bool(n.get("pictureUrl")) + imgs, downloads=int(n["downloads"]),
+                   likes=int(n["endorsements"]), version=n.get("version") or "",
+                   updated=int(datetime.fromisoformat(n["updatedAt"].replace("Z", "+00:00")).timestamp()))
+    elif source == "steam":
+        url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={int(id)}"
+        with open_url(url) as f:
+            page = f.read().decode("utf-8", "replace")
+        # shortcut: reads Steam's web page like steam_search does; empty fields if Steam changes it
+        desc = re.search(r'workshopItemDescription" id="highlightContent">(.*?)</div>\s*</div>', page, re.S)
+        text, _ = to_text(desc[1] if desc else "")
+        title = re.search(r'<div class="workshopItemTitle">([^<]*)</div>', page)
+        out.update(name=html.unescape(title[1]) if title else "", url=url, text=text,
+                   images=[html.unescape(u) for u in re.findall(r'id="previewImage(?:Main)?"[^>]*src="([^"]+)"', page)])
+    else:
+        raise UserError("Unknown mod site.")
+    out["images"] = list(dict.fromkeys(i for i in out["images"] if i.startswith("https://")))[:16]
+    out["text"] = out["text"][:20000]
+    return out
+
+
+def api_set_all(game, on):
+    """Turn every mod of a game on or off. Mods that clash with one already on stay off."""
+    g, notes = state["games"][game], []
+    for key, m in g["mods"].items():
+        if m["enabled"] != bool(on):
+            try:
+                (enable if on else disable)(game, key)
+            except UserError as e:
+                notes.append(f"{m['name']} stayed off: {e}")
+            save()
+    return {"notes": notes}
+
+
+def api_progress(job):
+    return PROGRESS.get(job, {})
+
+
+def latest(g, m):
+    """The newest rev a mod's site offers, or None when it can't tell."""
+    s, pid = m.get("source"), m.get("id")
+    if s == "gamebanana":
+        files = get(f"{GB}/Mod/{int(pid)}", _csvProperties="_aFiles").get("_aFiles") or []
+        f = max(files, key=lambda f: f["_tsDateAdded"], default=None)
+        return f and str(f.get("_idRow", f["_tsDateAdded"]))
+    if s == "thunderstore":
+        ns, name = pid.split("/")
+        return get(f"{TS}/api/experimental/package/{q(ns)}/{q(name)}/")["latest"]["version_number"]
+    return None  # Nexus needs a Mod Manager Download per file; files added by hand have no site
+
+
+def api_updates(game):
+    g = state["games"][game]
+    todo = [(k, m) for k, m in g["mods"].items() if m.get("rev") and m.get("source") in ("gamebanana", "thunderstore")]
+
+    def check(item):
+        k, m = item
+        try:
+            new = latest(g, m)
+        except Exception:
+            return k, None
+        return k, new if new and new != m["rev"] else None
+
+    with ThreadPoolExecutor(8) as ex:
+        return {"updates": {k: new for k, new in ex.map(check, todo) if new}, "checked": len(todo)}
+
+
+def api_update(game, key, job=""):
+    """Download the newest version next to the old one, then swap: a failed download leaves the mod as it was."""
+    g = state["games"][game]
+    m = g["mods"][key]
+    new_dir = lib(game, key + ".new")
+    rmtree_quiet(new_dir)
+    new_dir.mkdir(parents=True)
+    JOB.id = job
+    try:
+        with tempfile.TemporaryDirectory(dir=HOME) as tmp:
+            name, _deps, *ver = FETCH[m["source"]](g, m["id"], new_dir, Path(tmp))
+    except BaseException:
+        rmtree_quiet(new_dir)
+        raise
+    finally:
+        JOB.id = None
+        PROGRESS.pop(job, None)
+    was_on = m["enabled"]
+    if was_on:
+        disable(game, key)
+        save()
+    rmtree_quiet(lib(game, key))
+    new_dir.rename(lib(game, key))
+    version, rev = (ver + ["", ""])[:2]
+    m.update(name=name, version=version, rev=rev, installed=int(time.time()))
+    save()
+    notes = []
+    if was_on:
+        try:
+            enable(game, key)
+        except UserError as e:
+            notes.append(f"{name} was updated but is off. {e}")
+        save()
     return {"notes": notes}
 
 
@@ -762,15 +928,46 @@ def api_delete(game, key):
 
 
 API = {n[4:]: f for n, f in list(globals().items()) if n.startswith("api_")}
-READ_ONLY = {"search", "find_game", "open_folder"}  # network-only: don't make the page wait behind an install
+READ_ONLY = {"search", "find_game", "open_folder", "progress", "details", "updates"}  # network-only: don't make the page wait behind an install
+
+
+ART = {"library_600x900.jpg", "library_hero.jpg", "logo.png", "header.jpg", "capsule_184x69.jpg"}
+
+
+def steam_art(appid, name):
+    """Art the Steam client already cached. New clients keep it in librarycache/<appid>/ (sometimes in a
+    hashed subfolder), old ones as librarycache/<appid>_<name>. The CDN lacks it for many newer games."""
+    cache = steam_root() / "appcache" / "librarycache"
+    flat = cache / f"{appid}_{name}"
+    if flat.is_file():
+        return flat
+    folder = cache / appid
+    return next((f for f in folder.rglob(name) if f.is_file()), None) if folder.is_dir() else None
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # the token in the address keeps other websites from reading the page or driving the API
-        if self.path != f"/?t={TOKEN}":
+        path, _, query = self.path.partition("?")
+        if not secrets.compare_digest(query, f"t={TOKEN}"):
             return self.send_error(403)
-        self.reply(200, PAGE.replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
+        if path == "/":
+            return self.reply(200, PAGE.replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
+        m = re.fullmatch(r"/art/(\d{1,10})/([\w.]+)", path)
+        if not m or m[2] not in ART:
+            return self.send_error(404)
+        f = steam_art(*m.groups())
+        if not f:
+            self.send_response(302)
+            self.send_header("Location", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{m[1]}/{m[2]}")
+            return self.end_headers()
+        data = f.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png" if m[2].endswith(".png") else "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_POST(self):
         fn = API.get(self.path.removeprefix("/api/"))
@@ -882,7 +1079,7 @@ PAGE = r"""<!doctype html>
   --line:rgba(237,237,237,.08); --line2:rgba(237,237,237,.14);
   --text:#ededed; --text2:#a1a1a6; --muted:#85858b;
   --accent:#f0a43a; --accent-ink:#1c1306; --danger:#e5484d; --ok:#4cc38a;
-  --ease:cubic-bezier(.22,1,.36,1);
+  --ease:cubic-bezier(.22,1,.36,1); --tint:20,20,21;
   --sans:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
   --mono:"Cascadia Mono","Cascadia Code",Consolas,ui-monospace,monospace;
   color-scheme:dark;
@@ -890,7 +1087,14 @@ PAGE = r"""<!doctype html>
 * { box-sizing:border-box; }
 [hidden] { display:none !important; }
 html, body { margin:0; }
-body { background:var(--bg); color:var(--text); font:14px/20px var(--sans); -webkit-font-smoothing:antialiased; }
+body { background:var(--bg); color:var(--text); font:14px/20px var(--sans); -webkit-font-smoothing:antialiased; cursor:default; -webkit-user-select:none; user-select:none; }
+/* an app, not a page: only typed text and mod descriptions can be selected; pictures don't drag */
+input, textarea, .desc, .drawer h2, .files span:first-child { -webkit-user-select:text; user-select:text; }
+img { -webkit-user-drag:none; }
+::-webkit-scrollbar { width:12px; height:12px; }
+::-webkit-scrollbar-thumb { background:rgba(237,237,237,.14); border:3px solid transparent; border-radius:8px; background-clip:padding-box; }
+::-webkit-scrollbar-thumb:hover { background-color:rgba(237,237,237,.26); }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background:transparent; }
 button, input, select { font:inherit; color:inherit; }
 a { color:inherit; }
 :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
@@ -900,24 +1104,26 @@ a { color:inherit; }
 /* shell */
 .app { display:grid; grid-template-columns:256px minmax(0,1fr); min-height:100vh; }
 .side { position:sticky; top:0; height:100vh; overflow-y:auto; display:flex; flex-direction:column; padding:20px 12px; background:var(--side); border-right:1px solid var(--line); }
-.brand { display:flex; align-items:center; gap:10px; height:32px; padding:0 8px; font-size:16px; font-weight:600; background:none; border:0; cursor:pointer; text-align:left; }
+.brand { display:flex; align-items:center; gap:10px; height:32px; padding:0 8px; font-size:17px; font-weight:600; letter-spacing:-.01em; background:none; border:0; cursor:pointer; text-align:left; }
 .brand .i { width:20px; height:20px; color:var(--accent); }
 .side-label { margin:24px 8px 8px; font-size:12px; line-height:16px; color:var(--muted); }
 #games { display:flex; flex-direction:column; gap:2px; }
-.game { display:flex; align-items:center; gap:10px; width:100%; height:40px; padding:0 8px; border:0; border-radius:8px; background:none; text-align:left; cursor:pointer; transition:background-color .15s var(--ease); }
+.game { position:relative; display:flex; align-items:center; gap:12px; width:100%; height:44px; padding:0 8px; border:0; border-radius:8px; background:none; text-align:left; cursor:pointer; transition:background-color .15s var(--ease); }
 .game:hover { background:var(--card); }
 .game[aria-current=true] { background:var(--raised); box-shadow:inset 0 1px 0 rgba(255,255,255,.06); }
-.cap { width:56px; height:26px; flex:none; border-radius:4px; object-fit:cover; background:var(--raised); }
+.game[aria-current=true]:not(.nav-lib)::before { content:""; position:absolute; left:-12px; top:12px; bottom:12px; width:3px; border-radius:0 3px 3px 0; background:var(--accent); }
+.cap { width:64px; height:30px; flex:none; border-radius:6px; object-fit:cover; background:var(--raised); opacity:.7; transition:opacity .15s var(--ease); }
+.game:hover .cap, .game[aria-current=true] .cap { opacity:1; }
 .letter { display:grid; place-items:center; color:var(--muted); font-size:12px; }
 .game-name { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--text2); }
 .game[aria-current=true] .game-name { color:var(--text); }
 .count { font:12px/16px var(--mono); color:var(--muted); font-variant-numeric:tabular-nums; }
 .side-add { color:var(--text2); margin-top:8px; }
-.slot { width:56px; display:grid; place-items:center; flex:none; color:var(--muted); }
+.slot { width:64px; display:grid; place-items:center; flex:none; color:var(--muted); }
 .nav-lib { margin-top:20px; }
 .nav-settings { margin-top:auto; }
 .nav-lib[aria-current=true] .slot { color:var(--accent); }
-main { min-width:0; }
+main { min-width:0; background:radial-gradient(1400px 560px at 20% 0, rgba(var(--tint),.28), transparent 70%) no-repeat, var(--bg); transition:background-color .4s var(--ease); }
 
 /* buttons */
 .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:36px; padding:0 16px; border-radius:8px; border:1px solid var(--line); background:var(--raised); font-weight:500; white-space:nowrap; text-decoration:none; cursor:pointer;
@@ -936,43 +1142,127 @@ main { min-width:0; }
 .icon-btn.danger:hover { color:var(--danger); }
 
 /* game header: the game's own Steam art */
-.hero { position:relative; display:flex; align-items:flex-end; justify-content:space-between; gap:16px; height:240px; padding:0 32px 24px; overflow:hidden; background:var(--card); }
-.hero.plain { height:136px; background:var(--bg); }
-.hero-art { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:center 30%; }
-.hero:not(.plain)::after { content:""; position:absolute; inset:0; background:linear-gradient(to bottom, rgba(20,20,21,.05) 0%, rgba(20,20,21,.55) 55%, var(--bg) 100%); }
+.hero { position:relative; display:flex; align-items:flex-end; justify-content:space-between; gap:24px; height:clamp(300px, 42vh, 420px); padding:0 32px 32px; overflow:hidden; }
+.hero.plain { height:184px; }
+.hero-art, .spot-art { -webkit-mask-image:linear-gradient(to bottom, #000 35%, transparent 100%); mask-image:linear-gradient(to bottom, #000 35%, transparent 100%); }
+.hero-art { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:center 30%; animation:settle 1.1s var(--ease) both; }
+.hero:not(.plain)::after { content:""; position:absolute; inset:0; background:linear-gradient(90deg, rgba(20,20,21,.85) 0%, rgba(20,20,21,.35) 45%, rgba(20,20,21,0) 70%);
+  -webkit-mask-image:linear-gradient(to bottom, #000 50%, transparent 100%); mask-image:linear-gradient(to bottom, #000 50%, transparent 100%); }
 .hero > :not(.hero-art) { position:relative; z-index:1; }
-.hero h1 { margin:0; font-size:32px; line-height:1.15; font-weight:600; letter-spacing:-.01em; }
-.hero .meta { margin:6px 0 0; font:12px/16px var(--mono); color:var(--text2); }
+.hero-id { min-width:0; animation:rise .5s .1s var(--ease) both; }
+.hero h1 { max-width:18ch; margin:0; font-size:40px; line-height:1.1; font-weight:600; letter-spacing:-.02em; }
+.hero-logo { display:block; max-width:min(400px, 100%); max-height:128px; object-fit:contain; object-position:left bottom; filter:drop-shadow(0 4px 24px rgba(0,0,0,.65)); }
+.hero-stats { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+.stat { display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 10px; border:1px solid var(--line2); border-radius:8px; background:rgba(15,15,16,.62); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); font:12px/1 var(--mono); color:var(--text2); }
+.stat b { font-weight:500; color:var(--text); font-variant-numeric:tabular-nums; }
+.stat.hot { color:var(--accent); border-color:rgba(240,164,58,.4); }
+.stat.hot b { color:var(--accent); }
+.hero .actions { animation:rise .5s .16s var(--ease) both; }
+@keyframes settle { from { opacity:0; transform:scale(1.04); } }
 
 /* tabs */
-.tabs { position:sticky; top:0; z-index:5; display:flex; gap:4px; padding:0 32px; background:var(--bg); border-bottom:1px solid var(--line); }
-.tab { position:relative; display:flex; align-items:center; gap:8px; height:44px; padding:0 12px; border:0; background:none; color:var(--text2); cursor:pointer; transition:color .15s var(--ease); }
+.tabs { position:sticky; top:0; z-index:5; display:flex; gap:4px; padding:0 32px; background:rgba(20,20,21,.78); -webkit-backdrop-filter:blur(20px) saturate(1.4); backdrop-filter:blur(20px) saturate(1.4); border-bottom:1px solid var(--line); }
+.tab { position:relative; display:flex; align-items:center; gap:8px; height:48px; font-size:15px; padding:0 12px; border:0; background:none; color:var(--text2); cursor:pointer; transition:color .15s var(--ease); }
 .tab:hover, .tab[aria-selected=true] { color:var(--text); }
 .tab[aria-selected=true]::after { content:""; position:absolute; left:12px; right:12px; bottom:-1px; height:2px; border-radius:2px; background:var(--accent); }
 .panel { max-width:1440px; padding:24px 32px 64px; animation:rise .3s var(--ease); }
 
 /* search */
-.searchbar { display:flex; align-items:center; gap:10px; height:48px; padding:0 6px 0 16px; background:var(--card); border:1px solid var(--line); border-radius:12px; transition:border-color .15s var(--ease); }
-.searchbar:focus-within { border-color:var(--line2); }
+.searchwrap { position:relative; }
+.searchbar { display:flex; align-items:center; gap:10px; height:56px; padding:0 8px 0 18px; background:rgba(25,25,27,.86); border:1px solid var(--line2); border-radius:14px; box-shadow:0 1px 0 rgba(255,255,255,.04) inset, 0 8px 24px rgba(0,0,0,.18); transition:border-color .15s var(--ease), box-shadow .15s var(--ease); }
+.searchbar:focus-within { border-color:rgba(240,164,58,.55); box-shadow:0 0 0 4px rgba(240,164,58,.12), 0 8px 24px rgba(0,0,0,.18); }
+.searchbar:focus-within > .i { color:var(--accent); }
 .searchbar > .i { color:var(--muted); }
-.searchbar input { flex:1; min-width:0; height:100%; border:0; background:none; outline:none; font-size:15px; }
+.searchbar input { flex:1; min-width:0; height:100%; border:0; background:none; outline:none; font-size:16px; }
+.searchbar input::placeholder { color:var(--muted); }
 .searchbar .btn { border-radius:6px; }
+.kbd { display:inline-grid; place-items:center; min-width:22px; height:22px; padding:0 6px; border:1px solid var(--line2); border-bottom-width:2px; border-radius:6px; font:12px/1 var(--mono); color:var(--muted); }
+.clear { width:28px; height:28px; }
+.suggest { position:absolute; left:0; right:0; top:calc(100% + 6px); z-index:20; padding:4px; background:var(--raised); border:1px solid var(--line2); border-radius:12px; box-shadow:0 12px 32px rgba(0,0,0,.45); }
+.suggest-head { display:flex; justify-content:space-between; align-items:center; padding:6px 10px 4px; font-size:12px; color:var(--muted); }
+.suggest-head button { border:0; background:none; color:var(--muted); cursor:pointer; font-size:12px; }
+.suggest-head button:hover { color:var(--text); }
+.chip.toggle { margin-left:auto; }
+.mod { cursor:pointer; }
+.mod:focus-within, .mod:hover { border-color:var(--line2); }
+.thumb { position:relative; }
+.badge { position:absolute; z-index:1; top:8px; left:8px; display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 8px; border-radius:6px; background:rgba(15,15,16,.88); font:12px/1 var(--mono); color:var(--ok); }
+.badge .i { width:12px; height:12px; }
+.btn.progress { background:linear-gradient(90deg, rgba(240,164,58,.35) var(--p, 0%), var(--raised) var(--p, 0%)); color:var(--text); border-color:var(--line2); font-variant-numeric:tabular-nums; }
+
+/* mod page: a panel over the right side */
+.scrim { position:fixed; inset:0; z-index:40; background:rgba(0,0,0,.55); animation:fade .2s var(--ease); }
+.drawer { position:fixed; top:0; right:0; bottom:0; z-index:41; width:min(680px, 100vw); overflow-y:auto; background:var(--card); border-left:1px solid var(--line2); box-shadow:-24px 0 64px rgba(0,0,0,.4); animation:slide .28s var(--ease); }
+.drawer-top { position:sticky; top:0; z-index:2; display:flex; justify-content:space-between; align-items:center; gap:12px; height:56px; padding:0 16px 0 24px; background:var(--card); border-bottom:1px solid var(--line); }
+.drawer-top .src { font-size:13px; }
+.gal-main { display:grid; place-items:center; aspect-ratio:16/9; background:#0b0b0c; }
+.gal-main img { display:block; max-width:100%; max-height:100%; object-fit:contain; }
+.gal-thumbs { display:flex; gap:8px; overflow-x:auto; padding:12px 24px 0; }
+.gal-thumbs button { flex:none; width:80px; height:45px; padding:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:var(--raised); cursor:pointer; opacity:.6; transition:opacity .15s var(--ease), border-color .15s var(--ease); }
+.gal-thumbs button[aria-current=true], .gal-thumbs button:hover { opacity:1; border-color:var(--accent); }
+.gal-thumbs img { width:100%; height:100%; object-fit:cover; }
+.drawer-body { padding:20px 24px 48px; }
+.drawer h2 { margin:0; font-size:24px; line-height:30px; font-weight:600; letter-spacing:-.01em; overflow-wrap:anywhere; }
+.by { margin:4px 0 0; color:var(--text2); }
+.facts { display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:1px; margin:20px 0; overflow:hidden; background:var(--line); border:1px solid var(--line); border-radius:10px; }
+.fact { padding:10px 14px; background:var(--card); }
+.fact b { display:block; font:500 16px/22px var(--mono); font-variant-numeric:tabular-nums; }
+.fact span { font-size:12px; color:var(--muted); }
+.drawer .actions { margin-bottom:24px; }
+.sub { margin:24px 0 8px; font-size:13px; font-weight:500; color:var(--text2); }
+.desc { margin:0; white-space:pre-line; overflow-wrap:anywhere; color:var(--text2); line-height:22px; }
+.files { display:grid; gap:1px; overflow:hidden; background:var(--line); border:1px solid var(--line); border-radius:10px; }
+.files div { display:flex; justify-content:space-between; gap:12px; padding:8px 14px; background:var(--card); font:12px/18px var(--mono); color:var(--text2); }
+.files div span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tags { display:flex; flex-wrap:wrap; gap:6px; }
+.tags span { padding:2px 8px; border:1px solid var(--line); border-radius:6px; font:12px/18px var(--mono); color:var(--text2); }
+@keyframes slide { from { transform:translateX(24px); opacity:0; } }
+@keyframes fade { from { opacity:0; } }
+
+/* installed */
+.toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:16px; }
+.toolbar .find { width:260px; }
+.toolbar .spacer { flex:1; }
+.row-icon { width:40px; height:40px; flex:none; overflow:hidden; border-radius:8px; background:var(--raised); }
+.row-icon img { width:100%; height:100%; object-fit:cover; }
+.row-icon.letter { display:grid; place-items:center; color:var(--muted); }
+.row-name-btn { padding:0; border:0; background:none; text-align:left; cursor:pointer; }
+.row-name-btn:hover { text-decoration:underline; text-underline-offset:2px; }
+.btn.update { color:var(--accent); border-color:rgba(240,164,58,.35); }
+.tab .dot { margin-left:2px; }
 .filters { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
 .chip { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 12px; border:1px solid var(--line); border-radius:8px; background:none; color:var(--text2); cursor:pointer; transition:color .15s var(--ease), border-color .15s var(--ease), background-color .15s var(--ease); }
 .chip:hover { color:var(--text); border-color:var(--line2); }
 .chip[aria-pressed=true] { background:var(--raised); border-color:var(--line2); color:var(--text); }
 .status { margin:16px 0 0; font-size:13px; color:var(--muted); white-space:pre-line; }
 .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(232px, 1fr)); gap:16px; margin-top:16px; }
-.mod { display:flex; flex-direction:column; overflow:hidden; background:var(--card); border:1px solid var(--line); border-radius:12px; transition:border-color .15s var(--ease); }
-.mod:hover { border-color:var(--line2); }
+.mod { display:flex; flex-direction:column; overflow:hidden; background:var(--card); border:1px solid var(--line); border-radius:14px; transition:border-color .15s var(--ease), transform .2s var(--ease), box-shadow .2s var(--ease); }
+.mod:hover { border-color:var(--line2); transform:translateY(-2px); box-shadow:0 16px 40px rgba(0,0,0,.4); }
 .thumb { aspect-ratio:16/9; overflow:hidden; background:var(--raised); }
-.thumb img { display:block; width:100%; height:100%; object-fit:cover; }
+.thumb img { display:block; width:100%; height:100%; object-fit:cover; transition:transform .5s var(--ease); }
+.mod:hover .thumb img { transform:scale(1.04); }
+.thumb::after { content:""; position:absolute; inset:auto 0 0; height:40%; background:linear-gradient(to bottom, transparent, rgba(25,25,27,.5)); pointer-events:none; }
+.site { position:absolute; z-index:1; top:8px; right:8px; display:inline-flex; align-items:center; gap:6px; height:22px; padding:0 8px; border-radius:6px; background:rgba(15,15,16,.82); font:12px/1 var(--mono); color:var(--text); }
+.site::before { content:""; width:6px; height:6px; border-radius:3px; background:var(--site, var(--muted)); }
+.site.gamebanana { --site:#f5c542; } .site.nexus { --site:#e8793a; } .site.thunderstore { --site:#4aa8ff; } .site.steam { --site:#66c0f4; }
+.ribbon { position:absolute; z-index:1; left:12px; bottom:12px; display:inline-flex; align-items:center; gap:6px; height:26px; padding:0 10px; border-radius:7px; background:var(--accent); color:var(--accent-ink); font-size:12px; font-weight:600; }
+.ribbon .i { width:14px; height:14px; }
+.by-line { margin-top:2px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:13px; color:var(--muted); }
 .thumb .letter { width:100%; height:100%; font-size:28px; }
 .mod-body { flex:1; padding:12px 16px 0; overflow-wrap:anywhere; }
-.mod-title { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-weight:600; text-decoration:none; }
+.mod-title { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; padding:0; border:0; background:none; font-size:15px; line-height:20px; font-weight:600; text-align:left; cursor:pointer; }
 .mod-title:hover { text-decoration:underline; text-underline-offset:2px; }
 .mod-desc { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; margin:4px 0 0; font-size:13px; line-height:18px; color:var(--text2); }
 .mod-foot { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px 16px 16px; }
+.mod-foot .mod-stats { margin:0; min-width:0; }
+.panel { container-type:inline-size; }
+.grid { grid-auto-flow:dense; }
+@container (min-width:760px) {
+  .mod.feature { grid-column:span 2; grid-row:span 2; }
+  .mod.feature .thumb { flex:1; aspect-ratio:auto; min-height:220px; }
+  .mod.feature .mod-title { font-size:20px; line-height:26px; }
+  .mod.feature .mod-desc { -webkit-line-clamp:3; font-size:14px; line-height:20px; }
+}
 .src { font:12px/16px var(--mono); color:var(--muted); }
 .done { display:inline-flex; align-items:center; gap:6px; height:32px; font-size:13px; color:var(--ok); }
 .more { margin:40px 0 0; font-size:13px; line-height:22px; color:var(--muted); }
@@ -1018,11 +1308,26 @@ main { min-width:0; }
 
 /* library: spotlight on the last game played, then the cover wall */
 .lib { max-width:1600px; padding-bottom:64px; animation:rise .4s var(--ease); }
-.spot { position:relative; display:flex; flex-direction:column; justify-content:flex-end; align-items:flex-start; gap:16px; min-height:420px; padding:48px 32px 32px; overflow:hidden; background:var(--card); }
+.spot { position:relative; display:flex; flex-direction:column; justify-content:flex-end; align-items:flex-start; gap:16px; min-height:clamp(400px, 52vh, 520px); padding:48px 32px 32px; overflow:hidden; }
+.spot-art { animation:settle 1.1s var(--ease) both; }
 .spot-art { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:center 25%; }
-.spot::after { content:""; position:absolute; inset:0;
-  background:linear-gradient(90deg, rgba(20,20,21,.88) 0%, rgba(20,20,21,.45) 40%, rgba(20,20,21,0) 70%), linear-gradient(to bottom, rgba(20,20,21,0) 45%, var(--bg) 100%); }
+.spot::after { content:""; position:absolute; inset:0; background:linear-gradient(90deg, rgba(20,20,21,.88) 0%, rgba(20,20,21,.45) 40%, rgba(20,20,21,0) 70%);
+  -webkit-mask-image:linear-gradient(to bottom, #000 50%, transparent 100%); mask-image:linear-gradient(to bottom, #000 50%, transparent 100%); }
 .spot > :not(.spot-art) { position:relative; z-index:1; }
+.spot-art + .spot-art { z-index:0; }
+.spot-info { display:flex; flex-direction:column; align-items:flex-start; gap:16px; animation:rise .45s var(--ease) both; }
+.lib-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.seg { display:inline-flex; gap:2px; padding:3px; background:var(--card); border:1px solid var(--line); border-radius:10px; }
+.seg button { height:28px; padding:0 12px; border:0; border-radius:7px; background:none; color:var(--text2); font-size:13px; cursor:pointer; transition:background-color .15s var(--ease), color .15s var(--ease); }
+.seg button:hover { color:var(--text); }
+.seg button[aria-pressed=true] { background:var(--raised); color:var(--text); box-shadow:inset 0 1px 0 rgba(255,255,255,.06); }
+.cover { transform:perspective(700px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition:transform .25s var(--ease), box-shadow .2s var(--ease), border-color .15s var(--ease); }
+.cover:hover { transform:perspective(700px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translateY(-4px); }
+.cover::after { content:""; position:absolute; inset:0; background:radial-gradient(circle at var(--gx, 50%) var(--gy, 0%), rgba(255,255,255,.18), transparent 55%); opacity:0; transition:opacity .2s var(--ease); pointer-events:none; }
+.cover:hover::after { opacity:1; }
+.cover .tag { display:inline-flex; align-items:center; gap:4px; }
+.cover .tag .i { width:12px; height:12px; }
+.cover .tag.mods { top:auto; right:auto; bottom:8px; left:8px; color:var(--accent); }
 .spot-kicker { margin:0; font:12px/16px var(--mono); color:var(--text2); }
 .spot-logo { display:block; max-width:min(380px, 80%); max-height:150px; object-fit:contain; object-position:left bottom; filter:drop-shadow(0 4px 24px rgba(0,0,0,.6)); }
 .spot h1 { max-width:16ch; margin:0; font-size:44px; line-height:1.08; font-weight:600; letter-spacing:-.02em; }
@@ -1069,6 +1374,8 @@ main { min-width:0; }
 .icon-btn.on-art { width:36px; height:36px; background:rgba(20,20,21,.72); border:1px solid var(--line2); color:var(--text); }
 .tile-more { position:absolute; top:8px; left:8px; width:32px; height:32px; opacity:0; transition:opacity .15s var(--ease); }
 .tile-art:hover .tile-more, .tile-more:focus-visible { opacity:1; }
+.tile .cover { box-shadow:0 8px 24px rgba(0,0,0,.3); }
+.tile .cover:hover { box-shadow:0 18px 40px rgba(0,0,0,.5); }
 @media (hover:none) { .tile-more { opacity:1; } }
 
 /* first run: the Steam library as a shelf */
@@ -1078,7 +1385,7 @@ main { min-width:0; }
 .shelf-label { margin:48px 0 12px; font-size:13px; color:var(--text2); }
 .shelf { display:grid; grid-template-columns:repeat(auto-fill, minmax(136px, 1fr)); gap:16px; }
 .cover { position:relative; aspect-ratio:2/3; padding:0; overflow:hidden; background:var(--card); border:1px solid var(--line); border-radius:10px; cursor:pointer; transition:transform .18s var(--ease), border-color .15s var(--ease); }
-.cover:hover { transform:translateY(-2px); border-color:var(--line2); }
+.cover:hover { border-color:var(--line2); }
 .cover img { display:block; width:100%; height:100%; object-fit:cover; }
 .cover .cover-name { position:absolute; inset:0; display:flex; align-items:flex-end; padding:12px; font-size:13px; line-height:18px; text-align:left; color:var(--text2); }
 .cover .tag { position:absolute; top:8px; right:8px; padding:2px 6px; border-radius:4px; background:rgba(15,15,16,.85); font:12px/16px var(--mono); color:var(--text); }
@@ -1100,19 +1407,24 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 @media (max-width:760px) {
   .app { grid-template-columns:1fr; }
   .side { position:static; height:auto; border-right:0; border-bottom:1px solid var(--line); }
-  .hero { height:180px; padding:0 16px 16px; }
-  .hero h1 { font-size:26px; }
+  .hero { height:260px; flex-direction:column; align-items:flex-start; justify-content:flex-end; padding:0 16px 16px; }
+  .hero h1 { font-size:28px; }
+  .hero-logo { max-height:80px; }
   .tabs { padding:0 16px; overflow-x:auto; }
   .panel { padding:16px 16px 48px; }
   .welcome { padding:32px 16px; }
   .welcome h1 { font-size:28px; }
   .spot { min-height:340px; padding:32px 16px 24px; }
   .spot h1 { font-size:32px; }
+  .spot-logo { max-height:96px; }
   .lib-sec { padding:32px 16px 0; }
   .lib-head { flex-wrap:wrap; }
   .find { width:100%; }
   .tiles { grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:20px 12px; }
   .grid { grid-template-columns:1fr; }
+  .toolbar .find { width:100%; }
+  .drawer-body { padding:16px 16px 40px; }
+  .gal-thumbs { padding:12px 16px 0; }
 }
 @media (prefers-reduced-motion:reduce) { *, *::before, *::after { transition:none !important; animation:none !important; } }
 </style>
@@ -1174,18 +1486,23 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 
 <script>
 const T = "__TOKEN__";
-const NAMES = { gamebanana: "GameBanana", thunderstore: "Thunderstore", nexus: "Nexus Mods", steam: "Steam Workshop", github: "GitHub" };
-const ONE_CLICK = ["gamebanana", "thunderstore", "github"];
+const NAMES = { gamebanana: "GameBanana", thunderstore: "Thunderstore", nexus: "Nexus Mods", steam: "Steam Workshop" };
+const ONE_CLICK = ["gamebanana", "thunderstore"];
 // no search an app can use on these (no API, a login wall, or a key needed): web search them instead
 const MORE_SITES = [["moddb.com", "ModDB"], ["curseforge.com", "CurseForge"], ["mod.io", "mod.io"], ["patreon.com", "Patreon"], ["gta5-mods.com", "GTA5-Mods"],
   ["gamemaps.com", "GameMaps"], ["overtake.gg", "Overtake / RaceDepartment"], ["modthesims.info", "Mod The Sims"], ["loverslab.com", "LoversLab"],
   ["wabbajack.org", "Wabbajack"], ["indexgg.com", "indexgg"]];
 const ICONS = {  // lucide
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  sliders: '<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
   ext: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
   heart: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>',
   star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
   eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
@@ -1194,9 +1511,10 @@ const ICONS = {  // lucide
   sites: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
 };
-const STEAM_ART = (appid, file) => `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/${file}`;
+const STEAM_ART = (appid, file) => `/art/${appid}/${file}?t=${T}`;  // Steam's own cache first, then its CDN
 
 let S = { games: {} }, cur = null, shown = null, tab = "search", results = [], notes = [], filter = "all", steamGames = null;
+let updates = {}, checkedUpdates = null, hideInstalled = false, instFilter = "", searchClear, searchKbd, suggestBox;
 let pages = {}, more = {}, totals = {}, loading = false, searchSeq = 0, typeTimer, sortSel, moreBtn, sentinel, heroMenu;
 let heroMeta, heroActions, instCount, panels = {}, tabBtns = {}, installedBox, gridBox, filtersBox, statusLine, searchInput, searchBtn;
 const $ = id => document.getElementById(id);
@@ -1225,6 +1543,23 @@ function img(srcs, className, fallback) {
   const e = el("img", { src: first, alt: "", loading: "lazy", className });
   e.onerror = () => rest.length ? (e.src = rest.shift()) : e.replaceWith(fallback());
   return e;
+}
+// the page takes on the game's colour: the most vivid tones of its banner, kept dark
+function tint(image) {
+  let rgb = "20,20,21";
+  try {
+    if (image) {
+      const c = document.createElement("canvas"); c.width = c.height = 24;
+      const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(image, 0, 0, 24, 24);
+      const d = x.getImageData(0, 0, 24, 24).data; let r = 0, g = 0, b = 0, w = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2]), k = (mx - mn) * (mx > 40) + 1;
+        r += d[i] * k; g += d[i + 1] * k; b += d[i + 2] * k; w += k;
+      }
+      rgb = [r, g, b].map(v => Math.round(v / w)).join(",");
+    }
+  } catch {}  // art from Steam's CDN can't be read back; the page just stays neutral
+  document.querySelector("main").style.setProperty("--tint", rgb);
 }
 const letterTile = (name, className) => () => el("div", { className: `${className} letter`, textContent: (name || "?").trim()[0].toUpperCase() });
 let toastTimer;
@@ -1256,28 +1591,37 @@ function renderSide() {
     const g = S.games[id], n = Object.keys(g.mods).length;
     return el("button", { className: "game", ariaCurrent: String(id === cur), onclick: () => { cur = id; renderSide(); renderMain(); },
         oncontextmenu: e => { e.preventDefault(); gameMenu(e.currentTarget, id); } },
-      g.steam ? img(STEAM_ART(g.steam, "capsule_184x69.jpg"), "cap", letterTile(g.name, "cap")) : letterTile(g.name, "cap")(),
+      g.steam ? img([STEAM_ART(g.steam, "capsule_184x69.jpg"), STEAM_ART(g.steam, "header.jpg")], "cap", letterTile(g.name, "cap")) : letterTile(g.name, "cap")(),
       el("span", { className: "game-name", textContent: g.name }), el("span", { className: "count", textContent: n || "" }));
   }));
 }
 
 function renderMain() {
-  shown = cur; tab = "search"; results = []; notes = []; filter = "all";
+  shown = cur; tab = "search"; results = []; notes = []; filter = "all"; updates = {}; instFilter = ""; closeDetails();
   if (!cur) return renderWelcome();
   const g = S.games[cur];
   const gid = cur;
   heroMenu = el("button", { className: "icon-btn on-art", ariaLabel: "More for this game", title: "More", onclick: e => gameMenu(e.currentTarget, gid) }, icon("more"));
+  const title = () => el("h1", { textContent: g.name });
+  const art = g.steam && img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "hero-art", () => { hero.classList.add("plain"); tint(null); return ""; });
+  if (art) { art.loading = "eager"; art.addEventListener("load", () => tint(art)); } else tint(null);
+  const logo = g.steam ? img(STEAM_ART(g.steam, "logo.png"), "hero-logo", title) : title();
+  logo.alt = g.name;
   const hero = el("header", { className: "hero" + (g.steam ? "" : " plain") },
-    g.steam && img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "hero-art", () => { hero.classList.add("plain"); return ""; }),
-    el("div", {}, el("h1", { textContent: g.name }), heroMeta = el("p", { className: "meta" })), heroActions = el("div", { className: "actions" }));
+    art, el("div", { className: "hero-id" }, logo, heroMeta = el("div", { className: "hero-stats" })), heroActions = el("div", { className: "actions" }));
 
   const TABS = [["search", "Search mods"], ["installed", "Installed"], ["file", "Add a file"]];
   const tabs = el("div", { className: "tabs", role: "tablist" }, ...TABS.map(([k, label]) =>
     tabBtns[k] = el("button", { className: "tab", role: "tab", id: "tab-" + k, onclick: () => setTab(k) }, label,
       k === "installed" ? (instCount = el("span", { className: "count" })) : null)));
 
-  searchInput = el("input", { type: "search", placeholder: `Search mods for ${g.name}`, ariaLabel: "Search mods",
-    oninput: () => { clearTimeout(typeTimer); typeTimer = setTimeout(runSearch, 450); } });
+  searchInput = el("input", { type: "text", placeholder: `Search ${g.name} mods`, ariaLabel: "Search mods", autocomplete: "off",
+    oninput: () => { syncSearchBar(); clearTimeout(typeTimer); typeTimer = setTimeout(runSearch, 450); },
+    onfocus: () => { syncSearchBar(); showRecent(); }, onblur: () => setTimeout(() => { suggestBox.hidden = true; syncSearchBar(); }, 150),
+    onkeydown: e => { if (e.key === "Escape") { searchInput.value ? (searchInput.value = "", runSearch()) : searchInput.blur(); syncSearchBar(); } } });
+  searchClear = el("button", { className: "icon-btn clear", type: "button", ariaLabel: "Clear search", onclick: () => { searchInput.value = ""; syncSearchBar(); runSearch(); searchInput.focus(); } }, icon("x"));
+  searchKbd = el("span", { className: "kbd", title: "Press / or Ctrl+K to search", textContent: "/" });
+  suggestBox = el("div", { className: "suggest", hidden: true });
   sortSel = el("select", { className: "sort", ariaLabel: "Sort by", onchange: runSearch },
     ...[["popular", "Most popular"], ["newest", "Newest"], ["updated", "Recently updated"]].map(([value, textContent]) => el("option", { value, textContent })));
   moreBtn = el("button", { className: "btn", type: "button", textContent: "Load more", onclick: loadMore });
@@ -1289,7 +1633,9 @@ function renderMain() {
   const siteLink = ([site, label]) => el("a", { href: "#", target: "_blank", rel: "noopener", textContent: label,
     onclick: e => { e.currentTarget.href = "https://www.google.com/search?q=" + encodeURIComponent(`site:${site} ${g.name} ${searchInput.value}`); } });
   panels.search = el("section", { className: "panel", role: "tabpanel" },
-    el("form", { className: "searchbar", role: "search", onsubmit: e => { e.preventDefault(); runSearch(); } }, icon("search"), searchInput, sortSel, searchBtn),
+    el("div", { className: "searchwrap" },
+      el("form", { className: "searchbar", role: "search", onsubmit: e => { e.preventDefault(); runSearch(); } }, icon("search"), searchInput, searchClear, searchKbd, sortSel, searchBtn),
+      suggestBox),
     filtersBox, statusLine, gridBox, sentinel,
     el("p", { className: "more" }, "Also try ", ...MORE_SITES.flatMap((s, i) => [i ? " · " : "", siteLink(s)]),
       ". Download a mod there, then add it under Add a file."));
@@ -1302,6 +1648,7 @@ function renderMain() {
   setTab("search");
   renderInstalled();
   runSearch();
+  if (Object.values(g.mods).some(m => m.rev)) checkUpdates();  // quietly, so Installed shows what's new
 }
 
 function setTab(k) {
@@ -1310,6 +1657,44 @@ function setTab(k) {
   for (const [name, p] of Object.entries(panels)) p.hidden = name !== k;
   if (k === "search") searchInput.focus({ preventScroll: true });
 }
+
+// recent searches per game, kept in this browser profile only
+const recentKey = () => "loadout.recent." + cur;
+function recent() { try { return JSON.parse(localStorage.getItem(recentKey())) || []; } catch { return []; } }
+function remember(text) {
+  if (!text) return;
+  try { localStorage.setItem(recentKey(), JSON.stringify([text, ...recent().filter(t => t !== text)].slice(0, 8))); } catch {}
+}
+function syncSearchBar() {
+  searchClear.hidden = !searchInput.value;
+  searchKbd.hidden = !!searchInput.value || document.activeElement === searchInput;
+}
+function showRecent() {
+  const items = recent();
+  suggestBox.hidden = !items.length || !!searchInput.value;
+  if (suggestBox.hidden) return;
+  suggestBox.replaceChildren(
+    el("div", { className: "suggest-head" }, "Recent searches",
+      el("button", { type: "button", textContent: "Clear", onmousedown: e => { e.preventDefault(); try { localStorage.removeItem(recentKey()); } catch {} suggestBox.hidden = true; } })),
+    ...items.map(t => el("button", { className: "menu-item", type: "button",
+      onmousedown: e => { e.preventDefault(); searchInput.value = t; suggestBox.hidden = true; syncSearchBar(); runSearch(); } }, icon("clock"), t)));
+}
+// feel like an app: no browser menu, reload, print or page-save, and a dropped file never replaces the window
+document.addEventListener("contextmenu", e => { if (!e.target.closest("input, textarea") && !getSelection().toString()) e.preventDefault(); });
+document.addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "f5" || k === "f7" || k === "f12" || (e.ctrlKey && "rpsuo".includes(k) && k.length === 1) || (e.ctrlKey && e.shiftKey && k === "i")) e.preventDefault();
+});
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => e.preventDefault());
+// "/" or Ctrl+K: jump to search from anywhere
+document.addEventListener("keydown", e => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
+  if (!((e.key === "/" && !typing) || (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey)))) return;
+  e.preventDefault();
+  if (cur && searchInput) { setTab("search"); searchInput.focus(); searchInput.select(); }
+  else document.querySelector(".find input")?.focus();
+});
 
 function skeleton() {
   return el("div", { className: "mod skeleton", ariaHidden: "true" }, el("div", { className: "thumb" }),
@@ -1320,7 +1705,9 @@ const wanted = () => Object.keys(more).filter(k => more[k] && (filter === "all" 
 
 async function runSearch() {
   clearTimeout(typeTimer);
+  suggestBox.hidden = true; syncSearchBar();
   const game = cur, seq = ++searchSeq;
+  remember(searchInput.value.trim());
   results = []; notes = []; more = {}; totals = {}; pages = {}; loading = false;
   filtersBox.hidden = true; moreBtn.hidden = true; statusLine.textContent = "";
   gridBox.replaceChildren(...Array.from({ length: 8 }, skeleton));
@@ -1364,83 +1751,219 @@ function renderResults(from = 0) {
     onclick: () => { filter = k; renderResults(); if (sentinel.getBoundingClientRect().top < innerHeight + 800) loadMore(); } },
     label, el("span", { className: "count", textContent: fmt(n) }));
   const sources = Object.keys(more).filter(k => counts[k] || totals[k]);
-  filtersBox.replaceChildren(chip("all", "All", sources.reduce((a, k) => a + total(k), 0)), ...sources.map(k => chip(k, NAMES[k], total(k))));
+  const hide = el("button", { className: "chip toggle", ariaPressed: String(hideInstalled), onclick: () => { hideInstalled = !hideInstalled; renderResults(); } },
+    icon("check"), "Hide installed");
+  filtersBox.replaceChildren(chip("all", "All", sources.reduce((a, k) => a + total(k), 0)), ...sources.map(k => chip(k, NAMES[k], total(k))), hide);
   filtersBox.hidden = !results.length;
-  const shown = results.filter(m => filter === "all" || m.source === filter);
+  const visible = m => (filter === "all" || m.source === filter) && !(hideInstalled && isInstalled(m));
+  const shown = results.filter(visible);
   const of = filter === "all" ? sources.reduce((a, k) => a + total(k), 0) : total(filter);
   statusLine.textContent = [results.length ? `Showing ${shown.length.toLocaleString()} of ${of.toLocaleString()} mods` : notes.length ? "" : "No mods found. Try fewer or different words.", ...notes].filter(Boolean).join("\n");
-  const fresh = (from ? results.slice(from) : results).filter(m => filter === "all" || m.source === filter).map(card);
+  const fresh = (from ? results.slice(from) : results).filter(visible).map(card);
+  const top = shown[0];
+  if (!from && top && !searchInput.value.trim() && sortSel.value === "popular" && results.find(m => m.source === top.source) === top) {
+    fresh[0].classList.add("feature");
+    fresh[0].querySelector(".thumb").append(el("span", { className: "ribbon" }, icon("star"), `Top on ${NAMES[top.source]}`));
+  }
   if (from) gridBox.append(...fresh); else gridBox.replaceChildren(...fresh);
   moreBtn.hidden = !wanted().length;
   // a short page leaves the sentinel on screen, where the observer won't fire again: keep filling
   if (from && wanted().length) requestAnimationFrame(() => { if (sentinel.getBoundingClientRect().top < innerHeight + 800) loadMore(); });
 }
 
-function card(m) {
-  const game = cur, link = { href: m.url, target: "_blank", rel: "noopener" };
-  const done = () => el("span", { className: "done" }, icon("check"), "Installed");
-  const nexusDirect = m.source === "nexus" && S.nexus_user?.premium;
-  let action;
-  if (modKey(m.source, m.id) in S.games[game].mods) {
-    action = done();
-  } else if (m.source === "steam") {
-    action = el("button", { className: "btn sm", title: "Steam downloads Workshop mods and keeps them updated", onclick: () => busy(action, "Opening Steam…", async () => {
+const isInstalled = m => modKey(m.source, m.id) in S.games[cur].mods;
+const done = () => el("span", { className: "done" }, icon("check"), "Installed");
+
+// install with a live percentage on the button
+async function installMod(m, btn) {
+  const game = cur, job = Math.random().toString(36).slice(2);
+  const old = [...btn.childNodes];
+  btn.disabled = true; btn.classList.add("progress"); btn.textContent = "Starting…";
+  const poll = setInterval(async () => {
+    try {
+      const p = await api("progress", { job });
+      if (p.total) { const pct = Math.min(99, Math.floor(p.done / p.total * 100)); btn.style.setProperty("--p", pct + "%"); btn.textContent = `${pct}%`; }
+      else if (p.done) btn.textContent = `${(p.done / 1e6).toFixed(1)} MB`;
+    } catch {}
+  }, 250);
+  try {
+    const r = await api("install", { game, source: m.source, id: m.id, icon: m.icon || "", job });
+    toast(r.notes.join("\n") || `${m.name} is installed and on.`, r.notes.length > 0);
+    await refresh();
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
+  finally { clearInterval(poll); btn.disabled = false; btn.classList.remove("progress"); btn.style.removeProperty("--p"); btn.replaceChildren(...old); }
+}
+
+// the button a mod gets, wherever it's shown
+function modAction(m, big = false) {
+  const size = big ? " lg" : " sm";
+  if (isInstalled(m)) return done();
+  if (m.source === "steam") {
+    const b = el("button", { className: "btn" + size, title: "Steam downloads Workshop mods and keeps them updated", onclick: e => { e.stopPropagation(); busy(b, "Opening Steam…", async () => {
       await api("subscribe", { id: m.id });
       toast("Click Subscribe in Steam. Steam downloads the mod and keeps it updated.");
-    }) }, icon("download"), "Subscribe");
-  } else if (m.source === "nexus" && !nexusDirect) {
-    action = el("button", { className: "btn primary sm", onclick: () => {
+    }); } }, icon("download"), "Subscribe in Steam");
+    return b;
+  }
+  if (m.source === "nexus" && !S.nexus_user?.premium) {
+    return el("button", { className: "btn primary" + size, onclick: e => {
+      e.stopPropagation();
       if (!S.nexus_key) return openSettings("Connect Nexus Mods to install its mods.");
       window.open(m.url + "?tab=files", "_blank");
       toast("Nexus Mods opened in your browser. Click Mod Manager Download on the main file, and Loadout installs it.");
     } }, icon("download"), "Install");
-  } else {
-    action = el("button", { className: "btn primary sm", onclick: () => busy(action, "Installing…", async () => {
-      const r = await api("install", { game, source: m.source, id: m.id });
-      action.replaceWith(done());
-      toast(r.notes.join("\n") || `${m.name} is installed and on.`);
-      await refresh();
-    }) }, icon("download"), "Install");
   }
-  return el("article", { className: "mod" },
-    el("div", { className: "thumb" }, m.icon ? img(m.icon, "", letterTile(m.name, "")) : letterTile(m.name, "")()),
-    el("div", { className: "mod-body" }, el("a", { ...link, className: "mod-title", textContent: m.name }),
-      el("div", { className: "mod-stats" }, m.author && el("span", { textContent: m.author, title: "Author" }),
-        m.downloads != null && el("span", { title: "Downloads" }, icon("download"), fmt(m.downloads)),
-        m.likes != null && el("span", { title: m.source === "github" ? "Stars" : "Likes" }, icon(m.source === "github" ? "star" : "heart"), fmt(m.likes)),
-        m.downloads == null && m.views != null && el("span", { title: "Views" }, icon("eye"), fmt(m.views))),
+  const b = el("button", { className: "btn primary" + size, onclick: async e => {
+    e.stopPropagation();
+    if (await installMod(m, b)) b.replaceWith(done());
+  } }, icon("download"), "Install");
+  return b;
+}
+
+function card(m) {
+  const open = () => openDetails(m);
+  return el("article", { className: "mod", onclick: open },
+    el("div", { className: "thumb" }, m.icon ? img(m.icon, "", letterTile(m.name, "")) : letterTile(m.name, "")(),
+      isInstalled(m) && el("span", { className: "badge" }, icon("check"), "Installed"),
+      el("span", { className: "site " + m.source, textContent: NAMES[m.source] })),
+    el("div", { className: "mod-body" }, el("button", { className: "mod-title", type: "button", textContent: m.name, onclick: e => { e.stopPropagation(); open(); } }),
+      m.author && el("div", { className: "by-line", textContent: m.author }),
       m.desc && el("p", { className: "mod-desc", textContent: m.desc })),
-    el("div", { className: "mod-foot" }, el("span", { className: "src", textContent: NAMES[m.source] }), action));
+    el("div", { className: "mod-foot" },
+      el("div", { className: "mod-stats" },
+        m.downloads != null && el("span", { title: "Downloads" }, icon("download"), fmt(m.downloads)),
+        m.likes != null && el("span", { title: "Likes" }, icon("heart"), fmt(m.likes)),
+        m.downloads == null && m.views != null && el("span", { title: "Views" }, icon("eye"), fmt(m.views))),
+      modAction(m)));
+}
+
+// ---- mod page ----
+let drawer = null;
+function closeDetails() { drawer?.forEach(e => e.remove()); drawer = null; }
+document.addEventListener("keydown", e => { if (e.key === "Escape" && drawer && !document.querySelector("dialog[open]")) closeDetails(); });
+const day = ts => new Date(ts * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+function size(n) { return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB"; }
+
+async function openDetails(m) {
+  closeDetails();
+  const body = el("div", { className: "drawer-body" },
+    el("h2", { textContent: m.name }), m.author && el("p", { className: "by", textContent: `by ${m.author}` }),
+    el("div", { className: "actions", style: "margin-top:20px" }, modAction(m, true)),
+    ...Array.from({ length: 6 }, (_, i) => el("span", { className: "bone", style: `width:${[90, 75, 82, 60, 88, 40][i]}%` })));
+  const panel = el("aside", { className: "drawer", role: "dialog", ariaModal: "true", ariaLabel: m.name, tabIndex: -1 },
+    el("div", { className: "drawer-top" }, el("span", { className: "src", textContent: NAMES[m.source] }),
+      el("button", { className: "icon-btn", ariaLabel: "Close", onclick: closeDetails }, icon("x"))),
+    el("div", { className: "gal-main" }, m.icon ? img(m.icon, "", () => "") : ""), body);
+  drawer = [el("div", { className: "scrim", onclick: closeDetails }), panel];
+  document.body.append(...drawer);
+  panel.focus();
+  let d;
+  try { d = await api("details", { game: cur, source: m.source, id: m.id }); }
+  catch (e) { body.querySelectorAll(".bone").forEach(b => b.remove()); body.append(el("p", { className: "desc", textContent: `Couldn't load the mod page: ${e.message}` })); return; }
+  if (!drawer || drawer[1] !== panel) return;  // closed or another mod opened meanwhile
+  const pics = d.images.length ? d.images : (m.icon ? [m.icon] : []);
+  const main = panel.querySelector(".gal-main");
+  const show = i => { main.replaceChildren(img(pics[i], "", () => "")); thumbs.querySelectorAll("button").forEach((b, j) => b.ariaCurrent = String(i === j)); };
+  const thumbs = el("div", { className: "gal-thumbs" }, ...(pics.length > 1 ? pics.map((u, i) => el("button", { ariaLabel: `Picture ${i + 1}`, onclick: () => show(i) }, img(u, "", () => ""))) : []));
+  if (pics.length) show(0); else main.remove();
+  const downloads = d.downloads ?? m.downloads, likes = d.likes ?? m.likes;
+  const facts = [[downloads, "Downloads", fmt], [likes, m.source === "nexus" ? "Endorsements" : "Likes", fmt],
+    [d.views ?? m.views, "Views", fmt], [d.updated, "Updated", day], [d.version, "Version", v => v]].filter(([v]) => v != null && v !== "");
+  body.replaceChildren(...[
+    el("h2", { textContent: d.name || m.name }), (d.author || m.author) && el("p", { className: "by", textContent: `by ${d.author || m.author}` }),
+    facts.length && el("div", { className: "facts" }, ...facts.map(([v, label, f]) => el("div", { className: "fact" }, el("b", { textContent: f(v) }), el("span", { textContent: label })))),
+    el("div", { className: "actions" }, modAction(m, true), el("a", { className: "btn lg", href: d.url || m.url, target: "_blank", rel: "noopener" }, `Open on ${NAMES[m.source]}`, icon("ext"))),
+    d.requires?.length && el("div", {}, el("div", { className: "sub", textContent: "Installs these with it" }), el("div", { className: "tags" }, ...d.requires.map(r => el("span", { textContent: r })))),
+    d.files?.length && el("div", {}, el("div", { className: "sub", textContent: "Files" }),
+      el("div", { className: "files" }, ...d.files.map(f => el("div", {}, el("span", { textContent: f.name }), el("span", { textContent: [f.size && size(f.size), f.downloads != null && `${fmt(f.downloads)} downloads`].filter(Boolean).join(" · ") }))))),
+    el("div", { className: "sub", textContent: "About" }),
+    el("p", { className: "desc", textContent: d.text || m.desc || "No description." })].filter(Boolean));  // replaceChildren would print "undefined"/"0"
+  panel.insertBefore(thumbs, body);
+}
+
+async function checkUpdates(btn) {
+  const game = cur;
+  const work = async () => {
+    const r = await api("updates", { game });
+    if (game !== cur) return;
+    updates = r.updates; checkedUpdates = Date.now();
+    renderInstalled();
+    if (btn) toast(Object.keys(updates).length ? `${plural(Object.keys(updates).length, "update")} available` : `Everything is up to date (${plural(r.checked, "mod")} checked)`);
+  };
+  btn ? await busy(btn, "Checking…", work) : await work().catch(() => {});
+}
+async function updateMod(key, btn) {
+  const game = cur, job = Math.random().toString(36).slice(2);
+  btn.disabled = true; btn.classList.add("progress"); btn.textContent = "Updating…";
+  const poll = setInterval(async () => {
+    try { const p = await api("progress", { job }); if (p.total) { const pct = Math.min(99, Math.floor(p.done / p.total * 100)); btn.style.setProperty("--p", pct + "%"); btn.textContent = `${pct}%`; } } catch {}
+  }, 250);
+  try {
+    const r = await api("update", { game, key, job });
+    delete updates[key];
+    if (r.notes.length) toast(r.notes.join("\n"), true);
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
+  finally { clearInterval(poll); }
 }
 
 function renderInstalled() {
   const g = S.games[cur], mods = Object.entries(g.mods), on = mods.filter(([, m]) => m.enabled).length;
-  const paused = modState(g).paused;
-  heroMeta.textContent = paused ? `${plural(paused, "mod")} taken out for a clean run · Play puts them back`
-    : mods.length ? `${plural(mods.length, "mod")} installed · ${on} on` : "No mods installed yet";
+  for (const k of Object.keys(updates)) if (!(k in g.mods)) delete updates[k];
+  const nUpd = Object.keys(updates).length, paused = modState(g).paused;
+  const stat = (n, label, hot) => el("span", { className: "stat" + (hot ? " hot" : "") }, el("b", { textContent: n }), label);
+  heroMeta.replaceChildren(...(paused ? [el("span", { className: "stat", textContent: `${plural(paused, "mod")} out for a clean run · Play puts them back` })]
+    : mods.length ? [stat(mods.length, mods.length === 1 ? "mod" : "mods"), stat(on, "on"), nUpd && stat(nUpd, nUpd === 1 ? "update" : "updates", true)].filter(Boolean)
+    : [el("span", { className: "stat", textContent: "No mods yet" })]));
   heroActions.replaceChildren(...playButtons(cur, false).filter(Boolean), heroMenu);
-  instCount.textContent = mods.length || "";
+  instCount.replaceChildren(mods.length ? String(mods.length) : "", nUpd ? el("span", { className: "dot on", title: `${plural(nUpd, "update")} available` }) : "");
   if (!mods.length) {
     return installedBox.replaceChildren(el("div", { className: "empty" }, el("p", { textContent: "No mods installed yet" }),
       el("button", { className: "btn", textContent: "Search mods", onclick: () => setTab("search") })));
   }
-  installedBox.replaceChildren(el("div", { className: "list" }, ...mods.map(([key, m]) => {
+  const find = el("label", { className: "find" }, icon("search"), el("input", { type: "text", placeholder: "Filter installed mods", ariaLabel: "Filter installed mods", value: instFilter,
+    oninput: e => { instFilter = e.target.value; for (const r of installedBox.querySelectorAll(".row")) r.hidden = !r.dataset.name.includes(instFilter.trim().toLowerCase()); } }));
+  const check = el("button", { className: "btn sm", onclick: () => checkUpdates(check) }, icon("refresh"), "Check for updates");
+  const all = el("button", { className: "btn primary sm", onclick: async () => {
+    all.disabled = true;
+    for (const [i, key] of Object.keys(updates).entries()) { all.textContent = `Updating ${i + 1} of ${nUpd}…`; await updateMod(key, el("button")); }
+    toast("Updates installed"); await refresh();
+  } }, `Update all (${nUpd})`);
+  const anyOn = on > 0;
+  const flip = el("button", { className: "btn sm", onclick: () => busy(flip, anyOn ? "Turning off…" : "Turning on…", async () => {
+    const r = await api("set_all", { game: cur, on: !anyOn });
+    if (r.notes.length) toast(r.notes.join("\n"), true);
+    await refresh();
+  }) }, anyOn ? "Turn all off" : "Turn all on");
+
+  const rows = mods.sort(([ka, a], [kb, b]) => (kb in updates) - (ka in updates) || a.name.localeCompare(b.name)).map(([key, m]) => {
     const sw = el("input", { type: "checkbox", className: "switch", checked: m.enabled, ariaLabel: `${m.name} on`, onchange: async () => {
       sw.disabled = true;
       try { await api("toggle", { game: cur, key }); } catch (e) { toast(e.message, true); }
       await refresh();
     } });
     const kept = m.backed_up.length;
-    const meta = !m.enabled ? "Off · game files untouched"
-      : `${plural(m.files.length, "file")} · ${kept ? `${kept} original${kept === 1 ? "" : "s"} kept` : "nothing overwritten"}`;
+    const where = [m.source && m.source !== "file" ? NAMES[m.source] || "Added from a site" : "Added from a file", m.version && `v${m.version}`.replace(/^vv/, "v"), m.installed && `installed ${ago(m.installed)}`].filter(Boolean).join(" · ");
+    const state = !m.enabled ? "Off · game files untouched" : `${plural(m.files.length, "file")} · ${kept ? `${kept} original${kept === 1 ? "" : "s"} kept` : "nothing overwritten"}`;
     const rm = el("button", { className: "icon-btn danger", ariaLabel: `Remove ${m.name}`, title: "Remove", onclick: () => busy(rm, "…", async () => {
       if (!confirm(`Remove ${m.name}? Its files are taken out of the game and the originals put back.`)) return;
       await api("delete", { game: cur, key }); await refresh();
     }) }, icon("trash"));
-    return el("div", { className: "row" },
-      el("label", { className: "row-main" }, sw, el("span", { className: "row-text" },
-        el("span", { className: "row-name", textContent: m.name }), el("span", { className: "row-meta", textContent: meta }))), rm);
-  })));
+    const up = updates[key] && el("button", { className: "btn sm update", title: `Update to ${updates[key]}`, onclick: async () => { if (await updateMod(key, up)) { toast(`${m.name} updated`); await refresh(); } } },
+      icon("download"), "Update");
+    const canOpen = ["gamebanana", "thunderstore", "nexus", "steam"].includes(m.source) && m.id;
+    const name = canOpen ? el("button", { className: "row-name row-name-btn", textContent: m.name, onclick: e => { e.preventDefault(); openDetails({ source: m.source, id: m.id, name: m.name, icon: m.icon }); } })
+      : el("span", { className: "row-name", textContent: m.name });
+    const row = el("div", { className: "row" },
+      sw, m.icon ? el("div", { className: "row-icon" }, img(m.icon, "", () => "")) : el("div", { className: "row-icon letter", textContent: m.name.trim()[0].toUpperCase() }),
+      el("span", { className: "row-text", style: "flex:1" }, name, el("span", { className: "row-meta", textContent: where }), el("span", { className: "row-meta", textContent: state })),
+      up, rm);
+    row.dataset.name = m.name.toLowerCase();
+    row.hidden = !row.dataset.name.includes(instFilter.trim().toLowerCase());
+    return row;
+  });
+  installedBox.replaceChildren(el("div", { className: "toolbar" }, find, el("span", { className: "spacer" }), ...(nUpd ? [all] : []), check, flip), el("div", { className: "list" }, ...rows));
 }
 
 function fileForm() {
@@ -1529,20 +2052,52 @@ function named(name, className, ...kids) {  // data-name: what "Find a game" mat
   t.dataset.name = name.toLowerCase();
   return t;
 }
-function gameTile(id) {
-  const g = S.games[id], [text, on] = statusOf(g);
+// the spotlight: big art, logo and play for one game; hovering a tile brings that game up
+function fillSpot(spot, id) {
+  if (spot.dataset.id === id) return;
+  spot.dataset.id = id;
+  const g = S.games[id], [text, on] = statusOf(g), old = spot.querySelector(".spot-art");
+  const logo = img(STEAM_ART(g.steam, "logo.png"), "spot-logo", () => el("h1", { textContent: g.name }));
+  logo.alt = g.name; logo.loading = "eager";
+  const art = img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "spot-art", () => { old?.remove(); tint(null); return ""; });
+  art.loading = "eager";
+  art.addEventListener("load", () => { old?.remove(); tint(art); });  // keep the old picture until the new one is ready: no flash
+  const info = el("div", { className: "spot-info" },
+    el("p", { className: "spot-kicker", textContent: g.played ? `Last played ${ago(g.played)}` : "Ready to play" }),
+    logo,
+    el("div", { className: "spot-meta" }, el("span", { className: "dot" + (on ? " on" : "") }), text),
+    el("div", { className: "actions" }, ...playButtons(id, true), el("button", { className: "btn on-art lg", onclick: () => openGame(id) }, icon("sliders"), "Manage mods")));
+  spot.querySelector(".spot-info")?.remove();
+  spot.append(art, info);
+}
+// covers lean toward the pointer, with a soft light where it is
+function tilt(cover) {
+  if (matchMedia("(prefers-reduced-motion: reduce), (hover: none)").matches) return cover;
+  cover.addEventListener("pointermove", e => {
+    const r = cover.getBoundingClientRect(), x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
+    cover.style.setProperty("--ry", `${(x - .5) * 10}deg`); cover.style.setProperty("--rx", `${(.5 - y) * 10}deg`);
+    cover.style.setProperty("--gx", `${x * 100}%`); cover.style.setProperty("--gy", `${y * 100}%`);
+  });
+  cover.addEventListener("pointerleave", () => ["--rx", "--ry"].forEach(v => cover.style.removeProperty(v)));
+  return cover;
+}
+function gameTile(id, spot) {
+  const g = S.games[id], [text, on] = statusOf(g), n = modState(g).total;
+  let hover;
   const pb = el("button", { className: "tile-play", ariaLabel: `Play ${g.name}`, title: "Play", onclick: () => play(id, true, pb, "…") }, icon("play"));
   const mb = el("button", { className: "icon-btn on-art tile-more", ariaLabel: `More for ${g.name}`, title: "More", onclick: e => gameMenu(e.currentTarget, id) }, icon("more"));
   return named(g.name, "tile",
-    el("div", { className: "tile-art", oncontextmenu: e => { e.preventDefault(); gameMenu(mb, id); } },
-      el("button", { className: "cover", ariaLabel: `${g.name} mods`, onclick: () => openGame(id) }, cover(g.steam, g.name)), pb, mb),
+    el("div", { className: "tile-art", oncontextmenu: e => { e.preventDefault(); gameMenu(mb, id); },
+        onpointerenter: () => { if (spot) hover = setTimeout(() => fillSpot(spot, id), 160); }, onpointerleave: () => clearTimeout(hover) },
+      tilt(el("button", { className: "cover", ariaLabel: `${g.name} mods`, onclick: () => openGame(id), onfocus: () => spot && fillSpot(spot, id) },
+        cover(g.steam, g.name), n ? el("span", { className: "tag mods", textContent: plural(n, "mod") }) : null)), pb, mb),
     el("div", { className: "tile-name", textContent: g.name }),
     el("div", { className: "tile-meta" }, el("span", { className: "dot" + (on ? " on" : "") }), text));
 }
 function newTile(sg) {
   return named(sg.name, "tile new",
-    el("div", { className: "tile-art" }, el("button", { className: "cover", ariaLabel: `Add ${sg.name}`, onclick: () => openAdd(sg.id) },
-      cover(sg.id, sg.name), el("span", { className: "tag", textContent: "Add" }))),
+    el("div", { className: "tile-art" }, tilt(el("button", { className: "cover", ariaLabel: `Add ${sg.name}`, onclick: () => openAdd(sg.id) },
+      cover(sg.id, sg.name), el("span", { className: "tag" }, icon("plus"), "Add")))),
     el("div", { className: "tile-name", textContent: sg.name }),
     el("div", { className: "tile-meta", textContent: "Not added" }));
 }
@@ -1554,7 +2109,7 @@ function section(title, n, tiles, extra) {
 
 async function renderWelcome() {  // the library
   const box = el("div", { className: "lib" });
-  $("main").replaceChildren(box);
+  $("main").replaceChildren(box); tint(null);
   try { steamGames ||= await api("steam_games"); } catch (e) { toast(e.message, true); }
   if (cur) return;  // opened a game while Steam was being read
   const ids = Object.keys(S.games).sort((a, b) => (S.games[b].played || 0) - (S.games[a].played || 0));
@@ -1564,26 +2119,33 @@ async function renderWelcome() {  // the library
   if (!ids.length) {
     box.className = "welcome";
     box.append(el("h1", { textContent: "Mods for the Steam games on this PC" }),
-      el("p", { textContent: "Search GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub at once. Install with one click, play with or without mods, and turn a mod off to get the game's original files back." }),
+      el("p", { textContent: "Search GameBanana, Thunderstore, Nexus Mods and Steam Workshop at once. Install with one click, play with or without mods, and turn a mod off to get the game's original files back." }),
       rest.length ? el("div", {}, el("div", { className: "shelf-label", textContent: "Pick a game to start" }), el("div", { className: "tiles" }, ...rest.map(newTile)))
         : el("p", { className: "help", textContent: "No installed Steam games found. Install a game in Steam, then restart Loadout." }));
     return;
   }
 
-  const fid = ids[0], g = S.games[fid], [text, on] = statusOf(g);
-  const logo = img(STEAM_ART(g.steam, "logo.png"), "spot-logo", () => el("h1", { textContent: g.name }));
-  logo.alt = g.name; logo.loading = "eager";
-  const manage = el("button", { className: "btn on-art lg", textContent: "Mods", onclick: () => openGame(fid) });
-  box.append(el("section", { className: "spot" },
-    img([STEAM_ART(g.steam, "library_hero.jpg"), STEAM_ART(g.steam, "header.jpg")], "spot-art", () => ""),
-    el("p", { className: "spot-kicker", textContent: g.played ? `Last played ${ago(g.played)}` : "Ready to play" }),
-    logo,
-    el("div", { className: "spot-meta" }, el("span", { className: "dot" + (on ? " on" : "") }), text),
-    el("div", { className: "actions" }, ...playButtons(fid, true), manage)));
-
+  const spot = el("section", { className: "spot" });
+  fillSpot(spot, ids[0]);
+  box.append(spot);
   const find = el("label", { className: "find" }, icon("search"), el("input", { type: "search", placeholder: "Find a game", ariaLabel: "Find a game",
     oninput: e => { const q = e.target.value.trim().toLowerCase(); for (const t of box.querySelectorAll(".tile")) t.hidden = !t.dataset.name.includes(q); } }));
-  box.append(section("Your games", ids.length, ids.map(gameTile), ids.length + rest.length > 8 && find));
+  const SORTS = { recent: "Recent", name: "A–Z", mods: "Most mods" };
+  let order = "recent";
+  try { order = SORTS[localStorage.getItem("loadout.sort")] ? localStorage.getItem("loadout.sort") : "recent"; } catch {}
+  const sorted = () => [...ids].sort(order === "name" ? (a, b) => S.games[a].name.localeCompare(S.games[b].name)
+    : order === "mods" ? (a, b) => modState(S.games[b]).total - modState(S.games[a]).total : () => 0);
+  const yours = el("div", { className: "tiles" });
+  const fill = () => yours.replaceChildren(...sorted().map(id => gameTile(id, spot)));
+  const seg = el("div", { className: "seg", role: "group", ariaLabel: "Sort games" }, ...Object.entries(SORTS).map(([k, label]) =>
+    el("button", { type: "button", textContent: label, ariaPressed: String(k === order), onclick: e => {
+      order = k; try { localStorage.setItem("loadout.sort", k); } catch {}
+      seg.querySelectorAll("button").forEach(b => b.ariaPressed = String(b === e.currentTarget)); fill();
+    } })));
+  fill();
+  box.append(el("section", { className: "lib-sec" },
+    el("div", { className: "lib-head" }, el("h2", {}, "Your games", el("span", { className: "count", textContent: ids.length })),
+      el("div", { className: "lib-tools" }, ids.length > 1 && seg, ids.length + rest.length > 8 && find)), yours));
   if (rest.length) box.append(section("On this PC", rest.length, rest.map(newTile)));
 }
 

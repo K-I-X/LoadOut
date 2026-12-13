@@ -110,7 +110,7 @@ class Offline(Base):
 
         def fake_get(url, **_):
             pid = "/".join(url.rstrip("/").split("/")[-2:])
-            return {"latest": {"name": pid.split("/")[1], "download_url": pid, "dependencies": deps.get(pid, [])}}
+            return {"latest": {"name": pid.split("/")[1], "download_url": pid, "dependencies": deps.get(pid, []), "version_number": "1.0.0"}}
 
         def fake_download(pid, dest):
             with zipfile.ZipFile(dest, "w") as z:
@@ -145,29 +145,43 @@ class Offline(Base):
             mm.arrange(src, dest, self.game, "Cool")
             self.assertEqual(sorted(mm.files_of(dest)), sorted(str(Path(e)) for e in expect), files)
 
+    def test_update_swaps_files_and_a_failed_one_keeps_the_old(self):
+        version = {"v": "1.0.0"}
+        real_get, real_download = mm.get, mm.download
+        mm.get = lambda url, **_: {"latest": {"name": "Ready", "download_url": "x", "dependencies": [], "version_number": version["v"]}}
+
+        def fake_download(url, dest):
+            if version["v"] == "broken":
+                raise OSError("connection lost")
+            with zipfile.ZipFile(dest, "w") as z:
+                z.writestr("BepInEx/plugins/Ready.dll", version["v"])
+
+        mm.download = fake_download
+        dll = self.game / "BepInEx/plugins/Ready.dll"
+        try:
+            mm.api_install(self.gid, "thunderstore", "a/Ready")
+            m = mm.state["games"][self.gid]["mods"]["thunderstore-a_Ready"]
+            self.assertEqual((m["source"], m["id"], m["version"]), ("thunderstore", "a/Ready", "1.0.0"))
+            self.assertEqual(mm.api_updates(self.gid), {"updates": {}, "checked": 1})
+            version["v"] = "1.1.0"
+            self.assertEqual(mm.api_updates(self.gid)["updates"], {"thunderstore-a_Ready": "1.1.0"})
+            mm.api_update(self.gid, "thunderstore-a_Ready")
+            self.assertEqual((dll.read_text(), m["version"], m["enabled"]), ("1.1.0", "1.1.0", True))
+            version["v"] = "broken"
+            with self.assertRaises(OSError):
+                mm.api_update(self.gid, "thunderstore-a_Ready")
+            self.assertEqual((dll.read_text(), m["version"], m["enabled"]), ("1.1.0", "1.1.0", True))
+        finally:
+            mm.get, mm.download = real_get, real_download
+
     def test_bad_fomod_path_is_refused(self):
         src = self.mod_dir("evil", {"fomod/ModuleConfig.xml": FOMOD.replace('source="core"', 'source="..\\..\\x"')})
         with self.assertRaises(mm.UserError):
             mm.arrange(src, self.tmp / "out", self.game, "evil")
 
-    def test_github_installs_latest_release(self):
-        real_get, real_download = mm.get, mm.download
-        mm.get = lambda url, **_: {"assets": [{"name": "src.txt", "download_count": 9, "browser_download_url": "x"},
-                                              {"name": "Tool.zip", "download_count": 1, "browser_download_url": "zip"}]}
-
-        def fake_download(url, dest):
-            self.assertEqual(url, "zip")
-            with zipfile.ZipFile(dest, "w") as z:
-                z.writestr("Tool/scripts/tool.asi", "asi")
-
-        mm.download = fake_download
-        try:
+    def test_github_is_not_a_source(self):
+        with self.assertRaises(mm.UserError):
             mm.api_install(self.gid, "github", "someone/Tool")
-            with self.assertRaises(mm.UserError):
-                mm.api_install(self.gid, "github", "../../etc")
-        finally:
-            mm.get, mm.download = real_get, real_download
-        self.assertEqual((self.game / "scripts/tool.asi").read_text(), "asi")
 
     def test_nexus_download_link(self):
         mm.state["games"][self.gid]["nexus"] = "testgame"
@@ -248,15 +262,15 @@ class Offline(Base):
         g = mm.state["games"][self.gid]
         g.update(gamebanana="5", thunderstore="tc", steam="")  # steam="": no live Workshop request
         fake = lambda tag, n, more: lambda g, text, page, sort: ([{"id": f"{tag}{page}-{i}", "name": "m"} for i in range(n)], more, 99)
-        real = mm.gb_search, mm.ts_search, mm.gh_search
-        mm.gb_search, mm.ts_search, mm.gh_search = fake("g", 3, True), fake("t", 1, False), fake("h", 2, False)
+        real = mm.gb_search, mm.ts_search
+        mm.gb_search, mm.ts_search = fake("g", 3, True), fake("t", 2, False)
         try:
             first = mm.api_search(self.gid)
             more = mm.api_search(self.gid, page=2, sources=["gamebanana"])
         finally:
-            mm.gb_search, mm.ts_search, mm.gh_search = real
-        self.assertEqual([r["id"] for r in first["results"]], ["g1-0", "t1-0", "h1-0", "g1-1", "h1-1", "g1-2"])
-        self.assertEqual(first["more"], {"gamebanana": True, "thunderstore": False, "github": False})
+            mm.gb_search, mm.ts_search = real
+        self.assertEqual([r["id"] for r in first["results"]], ["g1-0", "t1-0", "g1-1", "t1-1", "g1-2"])
+        self.assertEqual(first["more"], {"gamebanana": True, "thunderstore": False})
         self.assertEqual({r["source"] for r in more["results"]}, {"gamebanana"})
         with self.assertRaises(mm.UserError):
             mm.api_set_sites(self.gid, nexus="../x")
@@ -285,6 +299,19 @@ class Server(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("games", json.loads(body))
         self.assertIs(json.loads(body)["nexus_key"], False)  # the page learns whether a key is set, never the key
+        # game art: Steam's cache (new hashed layout), else a redirect to its CDN; only known names
+        os.environ["ProgramFiles(x86)"] = tempfile.mkdtemp()  # steam_root() falls back here without the registry
+        cache = mm.steam_root() / "appcache" / "librarycache" / "1422450" / "ab12"
+        cache.mkdir(parents=True)
+        (cache / "logo.png").write_bytes(b"PNG")
+        self.assertEqual(call(f"/art/1422450/logo.png?t={mm.TOKEN}"), (200, b"PNG"))
+        self.assertEqual(call("/art/1422450/logo.png")[0], 403)
+        self.assertEqual(call(f"/art/1422450/..%2Fx?t={mm.TOKEN}")[0], 404)
+        self.assertEqual(call(f"/art/1422450/secret.txt?t={mm.TOKEN}")[0], 404)
+        no_redirect = type("NoRedirect", (urllib.request.HTTPRedirectHandler,), {"redirect_request": lambda *a: None})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.build_opener(no_redirect).open(f"{base}/art/620/header.jpg?t={mm.TOKEN}")
+        self.assertEqual((e.exception.code, e.exception.headers["Location"]), (302, "https://cdn.cloudflare.steamstatic.com/steam/apps/620/header.jpg"))
         srv.shutdown()
 
     def test_second_start_finds_the_running_copy(self):
@@ -321,7 +348,7 @@ class Live(Base):
         r = mm.api_search(self.gid, "dragon")
         self.assertEqual(r["notes"], [])
         got = {x["source"] for x in r["results"]}
-        self.assertEqual(got, {"nexus", "steam", "github"}, got)
+        self.assertEqual(got, {"nexus", "steam"}, got)
         nx = next(x for x in r["results"] if x["source"] == "nexus")
         self.assertTrue(nx["url"].startswith("https://www.nexusmods.com/skyrimspecialedition/mods/"))
         with self.assertRaises(mm.UserError):

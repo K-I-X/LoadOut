@@ -33,11 +33,11 @@ jobs:
 
       - name: Build the launcher
         run: |
-          sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
+          sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 nsis
           cd build
           x86_64-w64-mingw32-windres loadout.rc -O coff -o loadout.res.o
           x86_64-w64-mingw32-g++ -std=c++17 -O2 -municode -mwindows -Wall -Wno-unknown-pragmas -Ishim -I../webview2/build/native/include \
-            -o launcher.exe launcher.cpp loadout.res.o -static -lole32 -ldwmapi -lshell32 -luser32 -s
+            -o launcher.exe launcher.cpp loadout.res.o -static -lole32 -ldwmapi -lshell32 -luser32 -lgdi32 -s
 
       - name: Pack and check Loadout.exe
         run: |
@@ -45,6 +45,11 @@ jobs:
           cd build
           python pack.py ../python-win/tools launcher.exe ../dist/Loadout.exe ../webview2/runtimes/win-x64/native/WebView2Loader.dll
           python pack.py --check ../dist/Loadout.exe
+
+      - name: Build the installer
+        env:
+          V: ${{ inputs.version || github.ref_name }}
+        run: cd build && makensis -V2 -DVERSION="${V#v}" installer.nsi
 
       - name: Test
         run: python -m unittest test_modmanager
@@ -61,18 +66,19 @@ jobs:
 
           - Your Steam games as a library: pick one and Loadout finds it on the mod sites
           - Play with mods or without: a clean run takes every mod out, and Play with mods puts them back
-          - One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub, with an install button on every result
-            - GameBanana, Thunderstore and GitHub install with one click, dependencies and BepInEx included
+          - One search across GameBanana, Thunderstore, Nexus Mods and Steam Workshop that keeps loading as you scroll, with an install button on every result
+            - GameBanana and Thunderstore install with one click, dependencies and BepInEx included
             - Nexus Mods: connect your account in Settings. Premium installs straight from search; free accounts click Mod Manager Download on the mod's page
             - Steam Workshop: Subscribe opens the mod in Steam, which installs it and keeps it updated
           - Files go where the game expects them: Bethesda Data folders, FOMOD installers, BepInEx plugins
+          - A page for every mod with pictures, stats and files, and update checks for what you installed
           - Every game file a mod overwrites is backed up and put back when you turn the mod off
 
-          Download **Loadout.exe** below and double-click it. It's its own app, no Python needed. The first start takes a few seconds while it unpacks. The exe isn't signed, so Windows SmartScreen may warn: choose More info, then Run anyway.
+          Download **LoadoutSetup.exe** below and run it: it installs Loadout for you (no admin rights), adds it to the Start menu, and lists it in Settings > Apps. Prefer no install? **Loadout.exe** runs as is. Neither is signed, so Windows SmartScreen may warn: choose More info, then Run anyway.
           NOTES
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/Loadout.exe --clobber
+            gh release upload "$TAG" dist/LoadoutSetup.exe dist/Loadout.exe --clobber
             gh release edit "$TAG" --notes-file notes.md
           else
-            gh release create "$TAG" dist/Loadout.exe --title "Loadout ${TAG#v}" --notes-file notes.md --target "$GITHUB_SHA"
+            gh release create "$TAG" dist/LoadoutSetup.exe dist/Loadout.exe --title "Loadout ${TAG#v}" --notes-file notes.md --target "$GITHUB_SHA"
           fi

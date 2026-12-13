@@ -4,6 +4,7 @@
 // Payload layout, written by pack.py:
 //   records: u32 name_len, name (utf-8, '/' separated), u64 data_len, data
 //   footer:  u64 payload_start, char build_id[16], char magic[8] = "MODMGR01"
+#define _WIN32_WINNT 0x0A00  // Windows 10: per-monitor DPI calls
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -19,6 +20,12 @@ static ICoreWebView2Controller *ctl;
 static ICoreWebView2 *view;
 static wchar_t origin[64], pending[1024];  // pending: a Nexus link to hand over once the page has loaded
 static bool loaded;
+// the engine starts on a worker thread while the window already shows; it reports back with these
+enum { ENGINE_READY = WM_APP + 1, ENGINE_FAILED };
+static wchar_t g_exe[MAX_PATH], g_base[MAX_PATH], g_dir[MAX_PATH * 2], g_url[600], g_error[4200], g_place[MAX_PATH * 2];
+static const wchar_t *status = L"Starting Loadout";
+static PROCESS_INFORMATION engine;
+static HANDLE engine_in;
 
 static int fail(const wchar_t *msg) {
     MessageBoxW(win, msg, L"Loadout", MB_ICONERROR);
@@ -96,8 +103,47 @@ static void no_webview() {
     DestroyWindow(win);
 }
 
+static void start_webview(const wchar_t *dir, const wchar_t *data, const wchar_t *url);
+
+// what the window shows until the page is up: the app icon and one line of status
+static void paint_status(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT r; GetClientRect(h, &r);
+    HBRUSH bg = CreateSolidBrush(RGB(20, 20, 21));
+    FillRect(dc, &r, bg); DeleteObject(bg);
+    if (!loaded) {
+        UINT dpi = GetDpiForWindow(h);
+        int icon = MulDiv(64, dpi, 96), cx = (r.right - icon) / 2, cy = r.bottom / 2 - icon;
+        HICON ic = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, icon, icon, 0);
+        if (ic) { DrawIconEx(dc, cx, cy, ic, icon, icon, 0, NULL, DI_NORMAL); DestroyIcon(ic); }
+        NONCLIENTMETRICSW nm = {sizeof nm};
+        SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0, dpi);
+        nm.lfMessageFont.lfHeight = -MulDiv(15, dpi, 96);
+        HFONT font = CreateFontIndirectW(&nm.lfMessageFont), old = (HFONT)SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(161, 161, 166));
+        RECT t = {0, cy + icon + MulDiv(20, dpi, 96), r.right, r.bottom};
+        DrawTextW(dc, status, -1, &t, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old); DeleteObject(font);
+    }
+    EndPaint(h, &ps);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
+    case WM_PAINT:
+        paint_status(h);
+        return 0;
+    case ENGINE_READY: {
+        wchar_t data[MAX_PATH * 2];
+        swprintf(data, MAX_PATH * 2, L"%ls\\ModManager\\window", g_base);
+        start_webview(g_dir, data, g_url);
+        return 0;
+    }
+    case ENGINE_FAILED:
+        MessageBoxW(h, g_error, L"Loadout", MB_ICONERROR);
+        DestroyWindow(h);
+        return 0;
     case WM_SIZE:
         if (ctl) { RECT r; GetClientRect(h, &r); ctl->put_Bounds(r); }
         return 0;
@@ -109,6 +155,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         const wchar_t *s = (const wchar_t *)cd->lpData;
         if (cd->dwData == 1 && cd->cbData >= 2 && cd->cbData <= 2000 && !s[cd->cbData / 2 - 1] && nexus_link(s)) hand_over(s);
         return TRUE;
+    }
+    case WM_CLOSE: {  // next start opens where this one was
+        WINDOWPLACEMENT wp = {sizeof wp};
+        if (GetWindowPlacement(h, &wp)) {
+            FILE *f = _wfopen(g_place, L"wb");
+            if (f) { fwrite(&wp, sizeof wp, 1, f); fclose(f); }
+        }
+        DestroyWindow(h);
+        return 0;
     }
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -142,8 +197,20 @@ static void start_webview(const wchar_t *dir, const wchar_t *data, const wchar_t
             }
             ICoreWebView2Settings *st;
             if (SUCCEEDED(view->get_Settings(&st))) {
+                // an app window, not a browser: no reload/print/find keys, zoom, swipe-back, autofill or saved passwords
                 st->put_AreDevToolsEnabled(FALSE);
                 st->put_IsStatusBarEnabled(FALSE);
+                st->put_IsZoomControlEnabled(FALSE);
+                ICoreWebView2Settings3 *s3;
+                if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings3, (void **)&s3))) { s3->put_AreBrowserAcceleratorKeysEnabled(FALSE); s3->Release(); }
+                ICoreWebView2Settings4 *s4;
+                if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings4, (void **)&s4))) {
+                    s4->put_IsGeneralAutofillEnabled(FALSE); s4->put_IsPasswordAutosaveEnabled(FALSE); s4->Release();
+                }
+                ICoreWebView2Settings5 *s5;
+                if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings5, (void **)&s5))) { s5->put_IsPinchZoomEnabled(FALSE); s5->Release(); }
+                ICoreWebView2Settings6 *s6;
+                if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings6, (void **)&s6))) { s6->put_IsSwipeNavigationEnabled(FALSE); s6->Release(); }
                 st->Release();
             }
             EventRegistrationToken t;
@@ -175,6 +242,78 @@ static void start_webview(const wchar_t *dir, const wchar_t *data, const wchar_t
     if (FAILED(hr)) no_webview();
 }
 
+static DWORD fail_later(const wchar_t *msg) {
+    wcsncpy(g_error, msg, 4199);
+    PostMessageW(win, ENGINE_FAILED, 0, 0);
+    return 1;
+}
+
+// unpack (first start after an update) and start the engine, off the window's thread
+static DWORD WINAPI start_engine(void *) {
+    wchar_t done[MAX_PATH * 2], cmd[MAX_PATH * 6];
+    const wchar_t *exe = g_exe, *base = g_base;
+    wchar_t *dir = g_dir;
+    FILE *f = _wfopen(exe, L"rb");
+    if (!f) return fail_later(L"Can't read Loadout.exe.");
+
+    struct { uint64_t start; char id[16]; char magic[8]; } foot;
+    _fseeki64(f, -(int64_t)sizeof foot, SEEK_END);
+    int64_t end = _ftelli64(f);
+    if (!read_all(f, &foot, sizeof foot) || memcmp(foot.magic, "MODMGR01", 8))
+        return fail_later(L"Loadout.exe is damaged. Download it again.");
+
+    swprintf(dir, MAX_PATH * 2, L"%ls\\ModManager\\app-%.16hs", base, foot.id);
+    swprintf(done, MAX_PATH * 2, L"%ls\\.complete", dir);
+
+    // .complete is written last, so a run interrupted mid-unpack just unpacks again
+    if (GetFileAttributesW(done) == INVALID_FILE_ATTRIBUTES) {
+        status = L"Setting up Loadout. This happens once per update";
+        InvalidateRect(win, NULL, FALSE);
+        swprintf(cmd, MAX_PATH * 6, L"%ls\\x", dir);
+        make_parents(cmd);
+        if (!extract(f, (int64_t)foot.start, end, dir)) return fail_later(L"Couldn't unpack Loadout. Is the disk full?");
+        FILE *d = _wfopen(done, L"wb");
+        if (d) fclose(d);
+    }
+    fclose(f);
+
+    // the engine: pythonw (no console). It prints its address, then runs until we close its stdin.
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE out_r, out_w, in_r, in_w;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&in_r, &in_w, &sa, 0)) return fail_later(L"Couldn't start Loadout.");
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    swprintf(cmd, MAX_PATH * 6, L"\"%ls\\pythonw.exe\" \"%ls\\modmanager.py\" --app", dir, dir);
+    STARTUPINFOW si = {sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r; si.hStdOutput = out_w; si.hStdError = out_w;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, dir, &si, &engine))
+        return fail_later(L"Couldn't start Loadout.");
+    CloseHandle(out_w); CloseHandle(in_r);
+    engine_in = in_w;
+    static char said[4096];
+    DWORD got = 0, n;
+    while (got < sizeof said - 1 && ReadFile(out_r, said + got, 1, &n, NULL) && n && said[got] != '\n') got++;
+    said[got] = 0;
+    if (strncmp(said, "http://127.0.0.1:", 17)) {  // it failed: show what it said
+        while (got < sizeof said - 1 && ReadFile(out_r, said + got, (DWORD)(sizeof said - 1 - got), &n, NULL) && n) got += n;
+        said[got] = 0;
+        swprintf(g_error, 4200, L"Loadout couldn't start.\n\n%hs", said);
+        PostMessageW(win, ENGINE_FAILED, 0, 0);
+        return 1;
+    }
+    wchar_t *url = g_url;
+    MultiByteToWideChar(CP_UTF8, 0, said, -1, url, 600);
+    if (wchar_t *cr = wcschr(url, L'\r')) *cr = 0;
+    wcsncpy(origin, url, 63);
+    if (wchar_t *slash = wcschr(origin + 7, L'/')) slash[1] = 0;  // "http://127.0.0.1:port/"
+
+    status = L"Loading your library";
+    InvalidateRect(win, NULL, FALSE);
+    PostMessageW(win, ENGINE_READY, 0, 0);
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *link = argc > 1 && nexus_link(argv[1]) ? argv[1] : nullptr;
     // one Loadout at a time: bring the open window forward and pass it the link
@@ -192,62 +331,11 @@ int wmain(int argc, wchar_t **argv) {
         return 0;
     }
 
-    wchar_t exe[MAX_PATH], base[MAX_PATH], dir[MAX_PATH * 2], done[MAX_PATH * 2], cmd[MAX_PATH * 6];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return fail(L"Can't find my own file.");
-    FILE *f = _wfopen(exe, L"rb");
-    if (!f) return fail(L"Can't read Loadout.exe.");
-
-    struct { uint64_t start; char id[16]; char magic[8]; } foot;
-    _fseeki64(f, -(int64_t)sizeof foot, SEEK_END);
-    int64_t end = _ftelli64(f);
-    if (!read_all(f, &foot, sizeof foot) || memcmp(foot.magic, "MODMGR01", 8))
-        return fail(L"Loadout.exe is damaged. Download it again.");
-
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH)) return fail(L"LOCALAPPDATA is not set.");
-    swprintf(dir, MAX_PATH * 2, L"%ls\\ModManager\\app-%.16hs", base, foot.id);
-    swprintf(done, MAX_PATH * 2, L"%ls\\.complete", dir);
-
-    // .complete is written last, so a run interrupted mid-unpack just unpacks again
-    if (GetFileAttributesW(done) == INVALID_FILE_ATTRIBUTES) {
-        swprintf(cmd, MAX_PATH * 6, L"%ls\\x", dir);
-        make_parents(cmd);
-        if (!extract(f, (int64_t)foot.start, end, dir)) return fail(L"Couldn't unpack Loadout. Is the disk full?");
-        FILE *d = _wfopen(done, L"wb");
-        if (d) fclose(d);
-    }
-    fclose(f);
-
-    // the engine: pythonw (no console). It prints its address, then runs until we close its stdin.
-    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
-    HANDLE out_r, out_w, in_r, in_w;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&in_r, &in_w, &sa, 0)) return fail(L"Couldn't start Loadout.");
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
-    SetEnvironmentVariableW(L"LOADOUT_EXE", exe);  // for the Nexus link handler
-    swprintf(cmd, MAX_PATH * 6, L"\"%ls\\pythonw.exe\" \"%ls\\modmanager.py\" --app", dir, dir);
-    STARTUPINFOW si = {sizeof si};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in_r; si.hStdOutput = out_w; si.hStdError = out_w;
-    PROCESS_INFORMATION pi;
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, dir, &si, &pi))
-        return fail(L"Couldn't start Loadout.");
-    CloseHandle(out_w); CloseHandle(in_r);
-    static char said[4096];
-    DWORD got = 0, n;
-    while (got < sizeof said - 1 && ReadFile(out_r, said + got, 1, &n, NULL) && n && said[got] != '\n') got++;
-    said[got] = 0;
-    if (strncmp(said, "http://127.0.0.1:", 17)) {  // it failed: show what it said
-        while (got < sizeof said - 1 && ReadFile(out_r, said + got, (DWORD)(sizeof said - 1 - got), &n, NULL) && n) got += n;
-        said[got] = 0;
-        wchar_t msg[4200];
-        swprintf(msg, 4200, L"Loadout couldn't start.\n\n%hs", said);
-        return fail(msg);
-    }
-    wchar_t url[600];
-    MultiByteToWideChar(CP_UTF8, 0, said, -1, url, 600);
-    if (wchar_t *cr = wcschr(url, L'\r')) *cr = 0;
-    wcsncpy(origin, url, 63);
-    if (wchar_t *slash = wcschr(origin + 7, L'/')) slash[1] = 0;  // "http://127.0.0.1:port/"
+    if (!GetModuleFileNameW(NULL, g_exe, MAX_PATH)) return fail(L"Can't find my own file.");
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", g_base, MAX_PATH)) return fail(L"LOCALAPPDATA is not set.");
+    swprintf(g_place, MAX_PATH * 2, L"%ls\\ModManager\\window.pos", g_base);
+    if (link) wcscpy(pending, link);
+    SetEnvironmentVariableW(L"LOADOUT_EXE", g_exe);  // for the Nexus link handler
 
     WNDCLASSEXW wc = {sizeof wc};
     wc.lpfnWndProc = wndproc;
@@ -260,17 +348,25 @@ int wmain(int argc, wchar_t **argv) {
     win = CreateWindowExW(0, L"LoadoutWindow", L"Loadout", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 880, NULL, NULL, wc.hInstance, NULL);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(win, 20, &dark, sizeof dark);  // 20: DWMWA_USE_IMMERSIVE_DARK_MODE, a dark title bar
-    ShowWindow(win, SW_SHOWNORMAL);
-    if (link) wcscpy(pending, link);
+    WINDOWPLACEMENT wp;
+    FILE *pf = _wfopen(g_place, L"rb");
+    bool placed = pf && fread(&wp, sizeof wp, 1, pf) == 1 && wp.length == sizeof wp;
+    if (pf) fclose(pf);
+    if (placed) {  // SetWindowPlacement keeps it on a monitor that is still there
+        wp.showCmd = wp.showCmd == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        SetWindowPlacement(win, &wp);
+    } else ShowWindow(win, SW_SHOWNORMAL);
+    UpdateWindow(win);
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    wchar_t data[MAX_PATH * 2];
-    swprintf(data, MAX_PATH * 2, L"%ls\\ModManager\\window", base);
-    start_webview(dir, data, url);
+    HANDLE worker = CreateThread(NULL, 0, start_engine, NULL, 0, NULL);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
-    CloseHandle(in_w);  // tells the engine to finish what it's doing and quit
-    WaitForSingleObject(pi.hProcess, 60000);
+    WaitForSingleObject(worker, 60000);  // it may still be unpacking: let it finish cleanly
+    if (engine_in) {
+        CloseHandle(engine_in);  // tells the engine to finish what it's doing and quit
+        WaitForSingleObject(engine.hProcess, 60000);
+    }
     return 0;
 }
