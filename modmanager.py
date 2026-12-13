@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -55,10 +56,10 @@ def save():
 
 # ---------- network ----------
 
-def open_url(url, data=None):
+def open_url(url, data=None, headers=None):
     if not url.startswith("https://"):
         raise UserError(f"Refusing a non-https address: {url}")
-    headers = {"User-Agent": "Loadout/1.0"} | ({"Content-Type": "application/json"} if data else {})
+    headers = {"User-Agent": "Loadout/1.0"} | ({"Content-Type": "application/json"} if data else {}) | (headers or {})
     return urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=60)
 
 
@@ -117,6 +118,79 @@ def unpack(archive, dest):
     if r.returncode:
         raise UserError(f"Couldn't unpack {archive.name}: {r.stderr.strip()}\n"
                         "Extract it with 7-Zip and add the folder instead.")
+
+
+DATA_DIRS = {"meshes", "textures", "scripts", "interface", "sound", "music", "skse", "f4se", "obse", "seq", "strings",
+             "materials", "video", "lodsettings", "shadersfx", "grass", "nemesis_engine", "netscriptframework", "fomod"}
+PLUGINS = (".esp", ".esm", ".esl", ".bsa", ".ba2")
+
+
+def inside(base, rel):
+    """base / rel, refusing paths that climb out of base (mod archives are untrusted)."""
+    rel = PureWindowsPath(rel)
+    if rel.anchor or ".." in rel.parts:
+        raise UserError(f"The mod tries to write outside the game folder: {rel}")
+    return base.joinpath(*rel.parts)
+
+
+def copy_in(src, to):
+    if src.is_dir():
+        shutil.copytree(src, to, dirs_exist_ok=True)
+    else:
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, to)
+
+
+def fomod(root, to):
+    """Install a FOMOD archive (Nexus' installer format) with its required and recommended options."""
+    import xml.etree.ElementTree as ET
+    cfg = next((p for p in (root / "fomod").iterdir() if p.name.lower() == "moduleconfig.xml"), None)
+    if not cfg:
+        return False
+    x = ET.parse(cfg).getroot()
+    picks = list(x.findall("requiredInstallFiles/*"))
+    # shortcut: takes the defaults instead of asking; mods whose options matter need an options dialog
+    for group in x.iter("group"):
+        plugins = group.findall("plugins/plugin")
+        chosen = [pl for pl in plugins if (pl.find("typeDescriptor/type") is not None
+                                           and pl.find("typeDescriptor/type").get("name") in ("Required", "Recommended"))]
+        if not chosen and group.get("type") in ("SelectExactlyOne", "SelectAtLeastOne"):
+            chosen = plugins[:1]
+        for pl in chosen:
+            picks += pl.findall("files/*")
+    for f in picks:
+        src = inside(root, f.get("source", ""))
+        dst = f.get("destination")
+        copy_in(src, inside(to, dst if dst is not None else ("" if f.tag == "folder" else f.get("source"))))
+    return True
+
+
+def arrange(src, dest, game_root, name):
+    """Copy an unpacked mod from src into dest (laid out like the game folder), working out where it goes."""
+    root = src
+    while True:  # "SomeMod-1.2/" wrapper folders around the real files
+        kids = list(root.iterdir())
+        if len(kids) == 1 and kids[0].is_dir() and not (game_root / kids[0].name).exists() \
+                and kids[0].name.lower() not in DATA_DIRS:
+            root = kids[0]
+        else:
+            break
+    names = {p.name.lower() for p in root.iterdir()}
+    game = {p.name.lower(): p.name for p in game_root.iterdir()} if game_root.is_dir() else {}
+    data = game.get("data") if (game_root / game.get("data", "-")).is_dir() else None
+    if "fomod" in names and fomod(root, dest / data if data else dest):
+        return
+    if names & game.keys():
+        to = dest  # already laid out like the game folder
+    elif data and (names & DATA_DIRS or any(n.endswith(PLUGINS) for n in names)):
+        to = dest / data  # Bethesda games: meshes, textures and .esp files go into Data
+    elif "bepinex" in game and any(n.endswith(".dll") for n in names):
+        to = dest / "BepInEx" / "plugins" / re.sub(r"[^\w.-]", "_", name)
+    else:
+        # shortcut: anything unrecognised goes into the game folder itself; it shows under Installed and can be removed
+        to = dest
+    for p in root.iterdir():
+        copy_in(p, to / p.name)
 
 
 def place(path, dest):
@@ -285,10 +359,66 @@ def ts_fetch(g, pid, dest, tmp):
     return v["name"].replace("_", " "), deps
 
 
-FETCH = {"gamebanana": gb_fetch, "thunderstore": ts_fetch}
+def install_file(path, dest, tmp, g, name):
+    if path.suffix.lower() in ARCHIVES:
+        unpack(path, tmp / "x")
+    else:
+        (tmp / "x").mkdir()
+        shutil.copy2(path, tmp / "x" / path.name)
+    arrange(tmp / "x", dest, Path(g["folder"]), name)
 
 
-# Search-only sources: downloading needs Nexus Premium, Steam itself, or each project's own releases.
+def gh_fetch(g, pid, dest, tmp):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", pid):
+        raise UserError("Invalid GitHub project.")
+    try:
+        rel = get(f"https://api.github.com/repos/{pid}/releases/latest")
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):  # GitHub allows 60 anonymous API calls an hour
+            raise UserError("GitHub is limiting downloads right now. Try again in an hour.") from e
+        if e.code != 404:
+            raise
+        raise UserError(f"{pid} has no release to download. Open its page for how to install it.") from e
+    usable = [a for a in rel["assets"] if a["name"].lower().endswith(ARCHIVES + (".dll", ".asi", ".pak", ".esp", ".esm"))]
+    if not usable:
+        raise UserError(f"{pid}'s latest release has no mod file. Open its page for how to install it.")
+    a = max(usable, key=lambda a: (a["name"].lower().endswith(ARCHIVES), a["download_count"]))
+    download(a["browser_download_url"], tmp / a["name"])
+    install_file(tmp / a["name"], dest, tmp, g, pid.split("/")[1])
+    return pid.split("/")[1], []
+
+
+def nx_api(path, **params):
+    if not state.get("nexus_key"):
+        raise UserError("Connect your Nexus Mods account in Settings first.")
+    url = f"https://api.nexusmods.com/v1/{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
+    with open_url(url, headers={"apikey": state["nexus_key"]}) as r:
+        return json.load(r)
+
+
+def nx_fetch(g, mod, dest, tmp, link=None):
+    """link: file id, key and expiry from a Mod Manager Download button (free accounts); without it, Premium picks the main file."""
+    base = f"games/{g['nexus']}/mods/{int(mod)}"
+    if link:
+        file_id, extra = link["file"], {"key": link["key"], "expires": link["expires"]}
+    else:
+        if not state.get("nexus_user", {}).get("premium"):
+            raise UserError("Nexus Mods only allows direct installs for Premium members. "
+                            "Use Mod Manager Download on the mod's Files tab instead.")
+        files = nx_api(f"{base}/files.json", category="main")["files"] or nx_api(f"{base}/files.json")["files"]
+        if not files:
+            raise UserError("This mod has no files to download.")
+        file_id, extra = max(files, key=lambda f: (f.get("is_primary", False), f["uploaded_timestamp"]))["file_id"], {}
+    links = nx_api(f"{base}/files/{int(file_id)}/download_link.json", **extra)
+    name = nx_api(f"{base}.json")["name"]
+    path = tmp / Path(urllib.parse.urlparse(links[0]["URI"]).path).name
+    download(links[0]["URI"], path)
+    install_file(path, dest, tmp, g, name)
+    return name, []
+
+
+FETCH = {"gamebanana": gb_fetch, "thunderstore": ts_fetch, "github": gh_fetch, "nexus": nx_fetch}
+
 
 def nx_search(g, text):
     f = {"gameDomainName": [{"value": g["nexus"], "op": "EQUALS"}]}
@@ -363,7 +493,60 @@ def steam_games(root):
 # ---------- API used by the page (every api_* function is reachable as POST /api/<name>) ----------
 
 def api_state():
-    return state
+    return {**state, "nexus_key": bool(state.get("nexus_key"))}  # the page never needs the key itself
+
+
+def register_nxm():
+    """Make Nexus' Mod Manager Download buttons open Loadout.exe (as Vortex and Mod Organizer do)."""
+    exe = os.environ.get("LOADOUT_EXE")
+    if os.name != "nt" or not exe:
+        return
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm") as k:
+        winreg.SetValueEx(k, None, 0, winreg.REG_SZ, "URL:NXM Protocol")
+        winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(k, r"shell\open\command") as c:
+            winreg.SetValueEx(c, None, 0, winreg.REG_SZ, f'"{exe}" "%1"')
+
+
+def api_nexus_key(key):
+    key = key.strip()
+    if not key:
+        state.pop("nexus_key", None), state.pop("nexus_user", None)
+        save()
+        return {}
+    try:
+        with open_url("https://api.nexusmods.com/v1/users/validate.json", headers={"apikey": key}) as r:
+            u = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise UserError("Nexus Mods didn't accept that key. Copy it again from your Nexus account settings.") from e
+    state["nexus_key"], state["nexus_user"] = key, {"name": u["name"], "premium": bool(u["is_premium"])}
+    save()
+    register_nxm()
+    return state["nexus_user"]
+
+
+def api_nxm(link):
+    """A Mod Manager Download link: nxm://<game>/mods/<mod>/files/<file>?key=...&expires=..."""
+    u = urllib.parse.urlparse(link)
+    m = re.fullmatch(r"/mods/(\d+)/files/(\d+)", u.path)
+    qs = dict(urllib.parse.parse_qsl(u.query))
+    if u.scheme != "nxm" or not m or not re.fullmatch(r"[a-z0-9]+", u.netloc) or "key" not in qs:
+        raise UserError("That isn't a Nexus Mods download link.")
+    gid = next((i for i, g in state["games"].items() if g.get("nexus") == u.netloc), None)
+    if not gid:
+        raise UserError(f"Add the game first: no game in Loadout is linked to Nexus Mods' {u.netloc}.")
+    g, key, notes = state["games"][gid], f"nexus-{m[1]}", []
+    if key in g["mods"]:  # a newer file of a mod you have: replace it
+        api_delete(gid, key)
+    link = {"file": m[2], "key": qs["key"], "expires": qs.get("expires", "")}
+    install(gid, key, lambda d, t: nx_fetch(g, m[1], d, t, link), notes, set())
+    return {"game": gid, "name": g["mods"][key]["name"], "notes": notes}
+
+
+def api_subscribe(id):
+    os.startfile(f"steam://url/CommunityFilePage/{int(id)}")  # Steam's own page: Subscribe there and Steam installs it
+    return {}
 
 
 def api_steam_games():
@@ -593,12 +776,28 @@ def running_instance():
         return None
 
 
+def serve_app():
+    """Run under Loadout.exe: it shows the page in its own window and closes our stdin when that window closes."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"http://127.0.0.1:{srv.server_port}/?t={TOKEN}", flush=True)
+    stdin = sys.stdin.buffer
+    sys.stdout = sys.stderr = open(HOME / "loadout.log", "w", buffering=1)  # nobody reads the pipe after the address
+    if state.get("nexus_key"):
+        register_nxm()  # Loadout.exe may have moved since
+    stdin.read()  # returns when the window closes, or Loadout.exe is gone
+    with LOCK:  # let a running install finish before quitting
+        pass
+
+
 def main():
     if os.name != "nt":
         sys.exit("Loadout runs on Windows only.")
     if sys.version_info < (3, 12):
         return alert("Loadout needs Python 3.12 or newer: https://www.python.org/downloads/")
     HOME.mkdir(parents=True, exist_ok=True)
+    if "--app" in sys.argv:
+        return serve_app()
     if url := running_instance():  # one Loadout at a time: two would overwrite each other's mod list
         open_window(url)
         return
@@ -658,6 +857,7 @@ a { color:inherit; }
 .side-add { color:var(--text2); margin-top:8px; }
 .slot { width:56px; display:grid; place-items:center; flex:none; color:var(--muted); }
 .nav-lib { margin-top:20px; }
+.nav-settings { margin-top:auto; }
 .nav-lib[aria-current=true] .slot { color:var(--accent); }
 main { min-width:0; }
 
@@ -849,6 +1049,7 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
     <div class="side-label" id="gamesLabel" hidden>Your games</div>
     <nav id="games" aria-labelledby="gamesLabel"></nav>
     <button class="game side-add" id="addGameBtn"><span class="slot"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span>Add a Steam game</button>
+    <button class="game nav-settings" id="settingsBtn"><span class="slot"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg></span><span class="game-name">Settings</span></button>
   </aside>
   <main id="main"></main>
 </div>
@@ -874,12 +1075,31 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
     </div>
   </form>
 </dialog>
+<dialog id="settings">
+  <form id="settingsForm" class="dlg" method="dialog">
+    <div class="dlg-head">
+      <h2>Settings</h2>
+      <button type="button" class="icon-btn" id="closeSettings" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+    <p id="settingsWhy" class="help" hidden></p>
+    <div class="field">
+      <span>Nexus Mods</span>
+      <p id="nexusStatus" class="row-meta" style="margin:0"></p>
+    </div>
+    <label class="field"><span>Personal API key</span><input id="nexusKey" class="text" type="password" autocomplete="off" placeholder="Paste your key">
+      <span class="help">Find it on nexusmods.com under your account settings, API Keys, at the bottom of the page. Loadout then handles the site's Mod Manager Download buttons, and Premium members install straight from search.</span></label>
+    <div class="dlg-foot">
+      <a class="btn quiet" href="https://next.nexusmods.com/settings/api-keys" target="_blank" rel="noopener">Get my key</a>
+      <button class="btn primary" id="saveSettings">Connect</button>
+    </div>
+  </form>
+</dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 const T = "__TOKEN__";
 const NAMES = { gamebanana: "GameBanana", thunderstore: "Thunderstore", nexus: "Nexus Mods", steam: "Steam Workshop", github: "GitHub" };
-const ONE_CLICK = ["gamebanana", "thunderstore"];
+const ONE_CLICK = ["gamebanana", "thunderstore", "github"];
 // no search an app can use on these (no API, a login wall, or a key needed): web search them instead
 const MORE_SITES = [["moddb.com", "ModDB"], ["curseforge.com", "CurseForge"], ["mod.io", "mod.io"], ["patreon.com", "Patreon"], ["gta5-mods.com", "GTA5-Mods"],
   ["gamemaps.com", "GameMaps"], ["overtake.gg", "Overtake / RaceDepartment"], ["modthesims.info", "Mod The Sims"], ["loverslab.com", "LoversLab"],
@@ -1031,12 +1251,21 @@ function renderResults() {
 function card(m) {
   const game = cur, link = { href: m.url, target: "_blank", rel: "noopener" };
   const done = () => el("span", { className: "done" }, icon("check"), "Installed");
+  const nexusDirect = m.source === "nexus" && S.nexus_user?.premium;
   let action;
-  if (!ONE_CLICK.includes(m.source)) {
-    action = el("a", { ...link, className: "btn sm", title: m.source === "steam" ? "Subscribe on Steam to install" : "Download it there, then add it under Add a file" },
-      "Open page", icon("ext"));
-  } else if (modKey(m.source, m.id) in S.games[game].mods) {
+  if (modKey(m.source, m.id) in S.games[game].mods) {
     action = done();
+  } else if (m.source === "steam") {
+    action = el("button", { className: "btn sm", title: "Steam downloads Workshop mods and keeps them updated", onclick: () => busy(action, "Opening Steam…", async () => {
+      await api("subscribe", { id: m.id });
+      toast("Click Subscribe in Steam. Steam downloads the mod and keeps it updated.");
+    }) }, icon("download"), "Subscribe");
+  } else if (m.source === "nexus" && !nexusDirect) {
+    action = el("button", { className: "btn primary sm", onclick: () => {
+      if (!S.nexus_key) return openSettings("Connect Nexus Mods to install its mods.");
+      window.open(m.url + "?tab=files", "_blank");
+      toast("Nexus Mods opened in your browser. Click Mod Manager Download on the main file, and Loadout installs it.");
+    } }, icon("download"), "Install");
   } else {
     action = el("button", { className: "btn primary sm", onclick: () => busy(action, "Installing…", async () => {
       const r = await api("install", { game, source: m.source, id: m.id });
@@ -1204,6 +1433,31 @@ async function openAdd(appid = "") {
   if (appid) { $("gSteam").value = appid; $("gSteam").onchange(); } else $("gSteam").focus();
 }
 $("addGameBtn").onclick = () => openAdd();
+
+// ---- settings: Nexus Mods account ----
+function openSettings(why = "") {
+  const u = S.nexus_user;
+  $("settingsWhy").textContent = why; $("settingsWhy").hidden = !why;
+  $("nexusStatus").textContent = u ? `Connected as ${u.name} · ${u.premium ? "Premium: installs straight from search" : "Free: installs from Mod Manager Download"}` : "Not connected";
+  $("nexusKey").value = ""; $("saveSettings").textContent = u ? "Save key" : "Connect";
+  $("settings").showModal(); $("nexusKey").focus();
+}
+$("settingsBtn").onclick = () => openSettings();
+$("closeSettings").onclick = () => $("settings").close();
+$("settingsForm").onsubmit = e => { e.preventDefault(); busy($("saveSettings"), "Checking…", async () => {
+  const u = await api("nexus_key", { key: $("nexusKey").value });
+  $("settings").close(); await refresh();
+  toast(u.name ? `Connected to Nexus Mods as ${u.name}` : "Nexus Mods disconnected");
+}); };
+
+// Loadout.exe calls this with a Nexus Mods "Mod Manager Download" link
+window.nxm = link => {
+  toast("Installing from Nexus Mods…");
+  api("nxm", { link }).then(async r => {
+    toast(r.notes.join("\n") || `${r.name} is installed and on.`, r.notes.length > 0);
+    cur = r.game; await refresh(); renderMain(); setTab("installed");
+  }).catch(e => toast(e.message, true));
+};
 $("home").onclick = $("libBtn").onclick = () => { cur = null; renderSide(); renderMain(); };
 $("closeGame").onclick = $("cancelGame").onclick = () => dlg.close();
 $("gSteam").onchange = () => {
@@ -1237,5 +1491,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        alert(f"Loadout stopped: {type(e).__name__}: {e}")
+        if "--app" in sys.argv:  # Loadout.exe shows what we print
+            print(f"Loadout stopped: {type(e).__name__}: {e}", flush=True)
+        else:
+            alert(f"Loadout stopped: {type(e).__name__}: {e}")
         raise

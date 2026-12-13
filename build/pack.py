@@ -1,6 +1,6 @@
 """Build dist/Loadout.exe from launcher.exe + Windows Python (nuget `python` package) + modmanager.py.
 
-    python3 pack.py <python-nuget>/tools launcher.exe ../dist/Loadout.exe
+    python3 pack.py <python-nuget>/tools launcher.exe ../dist/Loadout.exe <webview2-nuget>/runtimes/win-x64/native/WebView2Loader.dll
     python3 pack.py --check ../dist/Loadout.exe
 
 Must run on the same Python minor version as the Windows runtime (.pyc files are version-bound).
@@ -38,7 +38,7 @@ def stdlib_zip(lib, ver):
     return buf.getvalue()
 
 
-def files(tools, app):
+def files(tools, app, loader):
     ver = "".join(map(str, sys.version_info[:2]))
     assert (tools / f"python{ver}.dll").exists(), f"runtime isn't Python {sys.version_info[:2]}: .pyc files would not load"
     for name in ["python.exe", "pythonw.exe", f"python{ver}.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"]:
@@ -49,11 +49,12 @@ def files(tools, app):
     yield f"python{ver}.zip", stdlib_zip(tools / "Lib", ver)
     yield f"python{ver}._pth", f"python{ver}.zip\n.\n".encode()  # sys.path = stdlib zip + this folder, nothing else
     yield "modmanager.py", app.read_bytes()
+    yield "WebView2Loader.dll", loader.read_bytes()  # launcher.cpp loads it to open the window
 
 
-def pack(tools, launcher, out):
+def pack(tools, launcher, out, loader):
     payload = b"".join(struct.pack("<I", len(n.encode())) + n.encode() + struct.pack("<Q", len(d)) + d
-                       for n, d in files(Path(tools), Path(__file__).parent.parent / "modmanager.py"))
+                       for n, d in files(Path(tools), Path(__file__).parent.parent / "modmanager.py", Path(loader)))
     stub = Path(launcher).read_bytes()
     build_id = hashlib.sha256(payload).hexdigest()[:16].encode()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -83,4 +84,4 @@ if __name__ == "__main__":
         got = check(sys.argv[2])
         print(len(got), "files:", ", ".join(sorted(got)[:8]), "...")
     else:
-        pack(*sys.argv[1:4])
+        pack(*sys.argv[1:5])

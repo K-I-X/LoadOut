@@ -12,6 +12,14 @@ os.environ["MODMANAGER_HOME"] = tempfile.mkdtemp()
 import modmanager as mm  # noqa: E402  (must load after MODMANAGER_HOME is set)
 
 
+FOMOD = """<config><moduleName>Mod</moduleName>
+<requiredInstallFiles><folder source="core" destination="" /></requiredInstallFiles>
+<installSteps><installStep name="Pick"><optionalFileGroups><group name="Look" type="SelectExactlyOne"><plugins>
+<plugin name="A"><files><folder source="opt\\a" destination="" /></files><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+<plugin name="B"><files><folder source="opt\\b" destination="" /></files><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+</plugins></group></optionalFileGroups></installStep></installSteps></config>"""
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -120,6 +128,74 @@ class Offline(Base):
             self.assertTrue((self.game / f).exists(), f)
         self.assertEqual(len(mm.state["games"][self.gid]["mods"]), 3)
 
+    def test_layouts_are_worked_out(self):
+        (self.game / "Data").mkdir()
+        cases = [  # what's in the download -> where it must land in the game folder
+            ({"Cool-1.2/meshes/a.nif": "", "Cool-1.2/Cool.esp": ""}, ["Data/meshes/a.nif", "Data/Cool.esp"]),
+            ({"Data/textures/t.dds": ""}, ["Data/textures/t.dds"]),
+            ({"tool/readme.txt": "", "tool/orig.dll": "new"}, ["readme.txt", "orig.dll"]),
+            ({"Mod/fomod/ModuleConfig.xml": FOMOD, "Mod/core/Core.esp": "", "Mod/opt/a/A.esp": "", "Mod/opt/b/B.esp": ""},
+             ["Data/Core.esp", "Data/A.esp"]),
+        ]
+        for i, (files, expect) in enumerate(cases):
+            src, dest = self.tmp / f"src{i}", self.tmp / f"dest{i}"
+            for rel, text in files.items():
+                (src / rel).parent.mkdir(parents=True, exist_ok=True)
+                (src / rel).write_text(text)
+            mm.arrange(src, dest, self.game, "Cool")
+            self.assertEqual(sorted(mm.files_of(dest)), sorted(str(Path(e)) for e in expect), files)
+
+    def test_bad_fomod_path_is_refused(self):
+        src = self.mod_dir("evil", {"fomod/ModuleConfig.xml": FOMOD.replace('source="core"', 'source="..\\..\\x"')})
+        with self.assertRaises(mm.UserError):
+            mm.arrange(src, self.tmp / "out", self.game, "evil")
+
+    def test_github_installs_latest_release(self):
+        real_get, real_download = mm.get, mm.download
+        mm.get = lambda url, **_: {"assets": [{"name": "src.txt", "download_count": 9, "browser_download_url": "x"},
+                                              {"name": "Tool.zip", "download_count": 1, "browser_download_url": "zip"}]}
+
+        def fake_download(url, dest):
+            self.assertEqual(url, "zip")
+            with zipfile.ZipFile(dest, "w") as z:
+                z.writestr("Tool/scripts/tool.asi", "asi")
+
+        mm.download = fake_download
+        try:
+            mm.api_install(self.gid, "github", "someone/Tool")
+            with self.assertRaises(mm.UserError):
+                mm.api_install(self.gid, "github", "../../etc")
+        finally:
+            mm.get, mm.download = real_get, real_download
+        self.assertEqual((self.game / "scripts/tool.asi").read_text(), "asi")
+
+    def test_nexus_download_link(self):
+        mm.state["games"][self.gid]["nexus"] = "testgame"
+        calls, real_api, real_download = [], mm.nx_api, mm.download
+
+        def fake_api(path, **params):
+            calls.append((path, params))
+            return {"name": "Big Mod"} if path.endswith("/mods/7.json") else [{"URI": "https://cdn.example/f/Big.zip?x=1"}]
+
+        def fake_download(url, dest):
+            self.assertEqual(dest.name, "Big.zip")
+            with zipfile.ZipFile(dest, "w") as z:
+                z.writestr("Big.txt", "big")
+
+        mm.nx_api, mm.download = fake_api, fake_download
+        try:
+            r = mm.api_nxm("nxm://testgame/mods/7/files/42?key=K&expires=99&user_id=1")
+            mm.api_nxm("nxm://testgame/mods/7/files/43?key=K&expires=99")  # a newer file replaces the old one
+            for bad in ["nxm://other/mods/7/files/42?key=K", "nxm://testgame/mods/7/files/42", "https://testgame/mods/7/files/42?key=K"]:
+                with self.assertRaises(mm.UserError, msg=bad):
+                    mm.api_nxm(bad)
+        finally:
+            mm.nx_api, mm.download = real_api, real_download
+        self.assertEqual((r["game"], r["name"]), (self.gid, "Big Mod"))
+        self.assertIn(("games/testgame/mods/7/files/42/download_link.json", {"key": "K", "expires": "99"}), calls)
+        self.assertEqual((self.game / "Big.txt").read_text(), "big")
+        self.assertEqual(list(mm.state["games"][self.gid]["mods"]), ["nexus-7"])
+
     def test_steam_library_detection(self):
         root, other = self.tmp / "Steam", self.tmp / "D" / "SteamLibrary"
         apps = [(root, "620", "Portal 2", "Portal 2"), (other, "892970", "Valheim", "Valheim"),
@@ -171,7 +247,9 @@ class Server(unittest.TestCase):
         self.assertEqual(call("/api/state", data=b"{}")[0], 403)
         self.assertEqual(call("/api/state", {"X-Token": "wrong"}, b"{}")[0], 403)
         code, body = call("/api/state", {"X-Token": mm.TOKEN}, b"{}")
-        self.assertEqual((code, list(json.loads(body))), (200, ["games"]))
+        self.assertEqual(code, 200)
+        self.assertIn("games", json.loads(body))
+        self.assertIs(json.loads(body)["nexus_key"], False)  # the page learns whether a key is set, never the key
         srv.shutdown()
 
     def test_second_start_finds_the_running_copy(self):

@@ -24,21 +24,26 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Get the Windows Python runtime
+      - name: Get the Windows Python runtime and the WebView2 SDK
         run: |
           curl -fsSL -o python.nupkg https://api.nuget.org/v3-flatcontainer/python/3.13.17/python.3.13.17.nupkg
           unzip -q python.nupkg -d python-win
+          curl -fsSL -o webview2.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4370.26/microsoft.web.webview2.1.0.4370.26.nupkg
+          unzip -q webview2.nupkg -d webview2
 
       - name: Build the launcher
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
-          x86_64-w64-mingw32-gcc -O2 -municode -mwindows -Wall -o build/launcher.exe build/launcher.c -luser32 -s
+          sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
+          cd build
+          x86_64-w64-mingw32-windres loadout.rc -O coff -o loadout.res.o
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -municode -mwindows -Wall -Wno-unknown-pragmas -Ishim -I../webview2/build/native/include \
+            -o launcher.exe launcher.cpp loadout.res.o -static -lole32 -ldwmapi -lshell32 -luser32 -s
 
       - name: Pack and check Loadout.exe
         run: |
           mkdir -p dist
           cd build
-          python pack.py ../python-win/tools launcher.exe ../dist/Loadout.exe
+          python pack.py ../python-win/tools launcher.exe ../dist/Loadout.exe ../webview2/runtimes/win-x64/native/WebView2Loader.dll
           python pack.py --check ../dist/Loadout.exe
 
       - name: Test
@@ -56,11 +61,12 @@ jobs:
 
           - Your Steam games as a library: pick one and Loadout finds it on the mod sites
           - Play with mods or without: a clean run takes every mod out, and Play with mods puts them back
+          - Install buttons for every site: Nexus Mods (connect your account in Settings), GitHub releases and Steam Workshop too
           - One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub
-          - One-click install from GameBanana and Thunderstore, dependencies and BepInEx included
+          - One-click install from GameBanana, Thunderstore and GitHub, dependencies and BepInEx included
           - Every game file a mod overwrites is backed up and put back when you turn the mod off
 
-          Download **Loadout.exe** below and double-click it. It opens in its own window, no Python needed. The first start takes a few seconds while it unpacks. The exe isn't signed, so Windows SmartScreen may warn: choose More info, then Run anyway.
+          Download **Loadout.exe** below and double-click it. It's its own app, no Python needed. The first start takes a few seconds while it unpacks. The exe isn't signed, so Windows SmartScreen may warn: choose More info, then Run anyway.
           NOTES
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/Loadout.exe --clobber

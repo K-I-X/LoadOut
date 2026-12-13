@@ -4,12 +4,15 @@ A mod manager for the Steam games on your Windows PC.
 
 - Your Steam games as a library with their cover art. Pick one and Loadout finds it on the mod sites.
 - Play with mods or without: a clean run takes every mod out, and the next Play with mods puts them back.
-- One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub.
-- One-click install from GameBanana and Thunderstore, dependencies included. BepInEx is set up for you for Thunderstore games.
-- Mods from anywhere else (Nexus, ModDB, CurseForge, ...) are added from the file you downloaded.
+- One search across GameBanana, Thunderstore, Nexus Mods, Steam Workshop and GitHub, with an install button on every result:
+  - GameBanana, Thunderstore and GitHub install with one click. Dependencies come along, and BepInEx is set up for Thunderstore games.
+  - Nexus Mods: connect your account in Settings with your personal API key. Premium members install straight from search; free accounts click Mod Manager Download on the mod's page and Loadout installs it, like Vortex does.
+  - Steam Workshop: Subscribe opens the mod in Steam, which downloads it and keeps it updated.
+- Files go where the game expects them: Bethesda games get their Data folder, FOMOD installers are run with their default options, BepInEx plugins land in BepInEx.
+- Mods from anywhere else (ModDB, CurseForge, ...) are added from the file you downloaded.
 - Every game file a mod overwrites is backed up. Turn a mod off and the originals come back.
 
-Loadout opens in its own window. Close the window to quit. It uses Microsoft Edge's app mode, which comes with Windows 10 and 11.
+Loadout is a Windows app with its own window. Close the window to quit. It draws its window with Microsoft Edge WebView2, which comes with Windows 11 and updated Windows 10; if it's missing, Loadout offers the download.
 
 ## Run it
 

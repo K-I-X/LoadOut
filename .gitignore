@@ -3,3 +3,4 @@ dist/
 build/launcher.exe
 python-win/
 *.nupkg
+build/*.o
